@@ -30,6 +30,12 @@ Run Ruff:
 uv run ruff check .
 ```
 
+Run the static type check:
+
+```bash
+uv run mypy
+```
+
 Build the documentation:
 
 ```bash
@@ -63,8 +69,9 @@ python -m build
 4. Update documentation when the public API, supported behavior, examples, or development workflow changes.
 5. Run `uv run pytest`.
 6. Run `uv run ruff check .`.
-7. Run `uv run --extra docs mkdocs build --strict` when docs changed.
-8. Update `CHANGELOG.md` under `[Unreleased]`.
+7. Run `uv run mypy`.
+8. Run `uv run --extra docs mkdocs build --strict` when docs changed.
+9. Update `CHANGELOG.md` under `[Unreleased]`.
 
 ## Coding guidelines
 

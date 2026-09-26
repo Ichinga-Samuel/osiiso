@@ -37,7 +37,9 @@ Accepts all the same parameters as [`AsyncQueue`](asyncqueue.md), plus:
 | `initargs` | `tuple` | `()` | Arguments passed to `initializer` |
 
 Unlike `AsyncQueue`, a bounded `ThreadQueue` (`size > 0`) **blocks** `submit()`
-until space frees instead of raising, giving natural backpressure.
+until space frees instead of raising, giving natural backpressure. A task or
+lifecycle hook that submits back into its own full queue receives
+`QueueFullError` instead of deadlocking the worker.
 
 Cancellation and per-task timeouts are event-driven: a timed-out or cancelled
 attempt is *abandoned* — its sidecar thread keeps running in the background,
@@ -80,6 +82,9 @@ Start worker threads. Called automatically by `run()` and `__enter__`.
 
 Execute all pending tasks and return a [`RunSummary`](runsummary.md). **Blocks
 the calling thread.**
+
+**Raises:** `ValueError` for a non-positive `timeout` or unknown `fail_policy`;
+`RuntimeError` if `run()` is already in progress.
 
 ### `shutdown(*, force=False) -> None`
 

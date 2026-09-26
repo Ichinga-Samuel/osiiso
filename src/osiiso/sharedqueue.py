@@ -16,7 +16,9 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from .asyncqueue import AsyncQueue
+from .checkpoint import Checkpoint
 from .exceptions import ClosedError
+from .group import TaskGroup
 from .handle import TaskHandle
 from .options import TaskOptions
 
@@ -59,9 +61,28 @@ class SharedQueue(AsyncQueue):
     def _enqueue(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> TaskHandle:
         return self._marshal(super()._enqueue, fn, args, opts)
 
-    def map(self, fn: Any, iterable: Iterable[Any], *, opts: TaskOptions | None = None, **overrides: Any) -> list[TaskHandle]:
+    def map(
+        self,
+        fn: Any,
+        iterable: Iterable[Any],
+        *,
+        opts: TaskOptions | None = None,
+        checkpoint: Checkpoint | None = None,
+        key: Callable[[Any], Any] | None = None,
+        namespace: str | None = None,
+        **overrides: Any,
+    ) -> list[TaskHandle]:
         """Like :meth:`AsyncQueue.map`, but safe from any thread (one loop round-trip for the whole batch)."""
-        return self._marshal(super().map, fn, iterable, opts=opts, **overrides)
+        return self._marshal(
+            super().map,
+            fn,
+            iterable,
+            opts=opts,
+            checkpoint=checkpoint,
+            key=key,
+            namespace=namespace,
+            **overrides,
+        )
 
     def group(
         self,
@@ -70,10 +91,23 @@ class SharedQueue(AsyncQueue):
         *,
         group_id: str | None = None,
         opts: TaskOptions | None = None,
+        checkpoint: Checkpoint | None = None,
+        key: Callable[[Any], Any] | None = None,
+        namespace: str | None = None,
         **overrides: Any,
-    ) -> Any:
+    ) -> TaskGroup:
         """Like :meth:`AsyncQueue.group`, but safe from any thread (one loop round-trip for the whole batch)."""
-        return self._marshal(super().group, tasks, iterable, group_id=group_id, opts=opts, **overrides)
+        return self._marshal(
+            super().group,
+            tasks,
+            iterable,
+            group_id=group_id,
+            opts=opts,
+            checkpoint=checkpoint,
+            key=key,
+            namespace=namespace,
+            **overrides,
+        )
 
     def _marshal(self, call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         """Run *call* on the queue's loop thread and block the caller until it returns."""
@@ -97,6 +131,6 @@ class SharedQueue(AsyncQueue):
                 return fut.result(timeout=1.0)
             except concurrent.futures.TimeoutError:
                 if fut.done():
-                    raise
-                if loop.is_closed():
+                    return fut.result()
+                if loop.is_closed() or not loop.is_running():
                     raise ClosedError("queue loop closed before the submission was processed") from None

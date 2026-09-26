@@ -44,7 +44,7 @@ This includes:
 
 | Extra | Packages |
 |-------|----------|
-| `dev` | pytest, pytest-asyncio, coverage, ruff, mkdocs, build |
+| `dev` | pytest, pytest-asyncio, coverage, ruff, mypy, mkdocs, build |
 | `docs` | mkdocs, mkdocs-material, pymdownx extensions |
 | `uvloop` | uvloop ≥ 0.19 |
 

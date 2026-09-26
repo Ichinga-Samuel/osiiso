@@ -15,14 +15,11 @@ from dataclasses import dataclass, field
 from functools import partial
 from inspect import isawaitable
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-from .checkpoint import canonical_key
+from .checkpoint import Checkpoint, canonical_key
 from .options import TaskOptions, resolve_opts
 from .result import make_result
-
-if TYPE_CHECKING:
-    from .checkpoint import Checkpoint
 
 logger = getLogger("osiiso")
 
@@ -73,7 +70,7 @@ def _emit(cb: Callable[..., Any] | None, *args: Any) -> None:
         return
     try:
         cb(*args)
-    except Exception:
+    except BaseException:
         logger.exception("callback %r raised", getattr(cb, "__name__", cb))
 
 
@@ -140,7 +137,16 @@ class _RateGate:
             return max(0.0, tat - self._tau - now)
 
 
-def _check_queue_args(workers: int | None, size: int, timeout: float | None, rate: float | None, burst: int) -> None:
+def _check_queue_args(
+    workers: int | None,
+    size: int,
+    timeout: float | None,
+    rate: float | None,
+    burst: int,
+    mode: QueueMode,
+    fail_policy: FailPolicy,
+    on_timeout: TimeoutPolicy,
+) -> None:
     """Validate the constructor arguments shared by every queue.
 
     Raises:
@@ -156,6 +162,20 @@ def _check_queue_args(workers: int | None, size: int, timeout: float | None, rat
         raise ValueError("rate must be > 0")
     if burst < 1:
         raise ValueError("burst must be >= 1")
+    if mode not in ("finite", "infinite"):
+        raise ValueError("mode must be 'finite' or 'infinite'")
+    if fail_policy not in ("continue", "fail_first"):
+        raise ValueError("fail_policy must be 'continue' or 'fail_first'")
+    if on_timeout not in ("cancel", "complete"):
+        raise ValueError("on_timeout must be 'cancel' or 'complete'")
+
+
+def _check_run_args(timeout: float | None, fail_policy: FailPolicy | None) -> None:
+    """Validate per-run overrides before mutating queue state."""
+    if timeout is not None and timeout <= 0:
+        raise ValueError("timeout must be > 0")
+    if fail_policy is not None and fail_policy not in ("continue", "fail_first"):
+        raise ValueError("fail_policy must be 'continue' or 'fail_first'")
 
 
 def _fan(fn: Any, entry: Any) -> tuple[Any, tuple[Any, ...]]:

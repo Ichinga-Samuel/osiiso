@@ -94,7 +94,7 @@ from osiiso import (
 |-------|-------------|
 | [OsiisoError](exceptions.md#osiisoerror) | Base exception |
 | [ClosedError](exceptions.md#closederror) | Queue is closed |
-| [QueueFullError](exceptions.md#queuefullerror) | Bounded `AsyncQueue` is full |
+| [QueueFullError](exceptions.md#queuefullerror) | Bounded queue cannot safely admit a task |
 | [ExecutionError](exceptions.md#executionerror) | Tasks failed |
 
 ### Utilities

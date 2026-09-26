@@ -12,6 +12,25 @@ This project follows semantic versioning where practical:
 
 ## [Unreleased]
 
+### Fixed
+
+- Validate queue policies and per-run overrides up front, preventing invalid `mode`, `fail_policy`, or `on_timeout` values from hanging or crashing a run.
+- Record task-raised `BaseException` outcomes instead of letting a worker exit with the queue permanently non-idle.
+- Publish queue accounting before done callbacks. Callbacks now observe the completed result and can submit follow-up work to bounded queues without deadlocking or letting `run()` return early.
+- Make `ThreadQueue.cancel()` safe when called from the task's execution thread, and fail reentrant submissions to a full sync queue explicitly with `QueueFullError`.
+- Recreate loop-bound asyncio primitives during `AsyncQueue.reset()`, allowing a reset queue to be reused on another event loop.
+- Close or cancel bare awaitables removed before execution and reject positional arguments that would otherwise be silently ignored.
+- Detect a stopped `SharedQueue` loop while a foreign thread is waiting for admission, and return a concurrently completed submission instead of spuriously raising a polling timeout.
+- Close multiprocessing pipes if worker startup fails.
+
+### Changed
+
+- `SharedQueue.map()` and `group()` now expose the full checkpoint signature in their inline typing information.
+- Checkpoint batch lookups de-duplicate keys before querying SQLite.
+- Constructor and lifecycle callback failures are contained consistently, including `BaseException` subclasses.
+- Registered the internals guide in the documentation navigation and refreshed stale development details.
+- Added mypy configuration, CI type checking, and an 85% coverage floor.
+
 ---
 
 ## [1.1.0] — 2026-07-26

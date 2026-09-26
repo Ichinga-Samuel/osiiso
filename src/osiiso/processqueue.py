@@ -110,7 +110,7 @@ class _Slot:
 
     __slots__ = ("_ctx", "_init", "_initargs", "proc", "conn", "lock")
 
-    def __init__(self, ctx: BaseContext, initializer: Any, initargs: tuple[Any, ...]) -> None:
+    def __init__(self, ctx: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
         """Record how to spawn the subprocess; nothing starts until :meth:`ensure`.
 
         Args:
@@ -135,7 +135,12 @@ class _Slot:
             proc = self._ctx.Process(
                 target=_pool_main, args=(child, self._init, self._initargs), name="osiiso-pool-worker", daemon=True
             )
-            proc.start()
+            try:
+                proc.start()
+            except BaseException:
+                parent.close()
+                child.close()
+                raise
             child.close()
             self.proc, self.conn = proc, parent
 

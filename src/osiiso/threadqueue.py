@@ -123,11 +123,13 @@ class ThreadQueue(_SyncQueue):
 
         def sidecar() -> None:
             """Run the task, box its value or exception, then wake the worker."""
+            self._task_context.active = True
             try:
                 box.append(("v", t.fn(*t.args)))
             except BaseException as exc:
                 box.append(("e", exc))
             finally:
+                self._task_context.active = False
                 wake.set()
 
         sidecar_thread = threading.Thread(target=sidecar, name=f"osiiso-exec-{t.handle.task_id[:8]}", daemon=True)

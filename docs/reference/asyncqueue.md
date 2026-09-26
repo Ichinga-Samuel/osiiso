@@ -59,7 +59,7 @@ Submit a single task. Returns a [`TaskHandle`](handles.md#taskhandle).
 **Raises:** [`ClosedError`](exceptions.md#closederror) if the queue is not
 accepting tasks; [`QueueFullError`](exceptions.md#queuefullerror) if a bounded
 queue (`size > 0`) is full; `ValueError` if a bare awaitable is submitted with
-`retries > 0` (a spent coroutine cannot be re-awaited).
+positional arguments or `retries > 0` (a spent coroutine cannot be re-awaited).
 
 ### `map(fn, iterable, *, opts=None, checkpoint=None, key=None, namespace=None, **overrides) -> list[TaskHandle]`
 
@@ -107,7 +107,8 @@ Execute all pending tasks and return a [`RunSummary`](runsummary.md).
 | `strict` | `bool` | `False` | Raise [`ExecutionError`](exceptions.md#executionerror) on failure |
 | `fail_policy` | `str \| None` | `None` | Override queue fail policy for this run |
 
-**Raises:** `RuntimeError` if `run()` is already in progress.
+**Raises:** `ValueError` for a non-positive `timeout` or unknown `fail_policy`;
+`RuntimeError` if `run()` is already in progress.
 
 ### `await shutdown(*, force=False) -> None`
 

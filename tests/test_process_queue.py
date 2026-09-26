@@ -24,6 +24,10 @@ def slow(seconds):
     return "done"
 
 
+def raise_keyboard_interrupt():
+    raise KeyboardInterrupt("stop")
+
+
 class TestSubmit:
     def test_submit_and_run(self):
         q = ProcessQueue(workers=2)
@@ -418,6 +422,14 @@ class TestConstructorValidation:
         with pytest.raises(ValueError, match="workers must be > 0"):
             ProcessQueue(workers=0)
 
+    @pytest.mark.parametrize(
+        ("argument", "value"),
+        [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")],
+    )
+    def test_invalid_policy_values(self, argument, value):
+        with pytest.raises(ValueError, match=argument):
+            ProcessQueue(**{argument: value})
+
 
 # -- stats property ------------------------------------------------------------
 
@@ -627,3 +639,12 @@ class TestDetachedProcess:
         assert summary.total_submitted == 1
         assert summary.values == (20,)
         assert h.value() == 10
+
+
+class TestLifecycleRegressions:
+    def test_base_exception_becomes_failed_result(self):
+        q = ProcessQueue(workers=1)
+        handle = q.submit(raise_keyboard_interrupt)
+        summary = q.run()
+        assert summary.failed == 1
+        assert isinstance(handle.exception(), KeyboardInterrupt)

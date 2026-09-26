@@ -373,7 +373,8 @@ everything immediately instead.
 
 Bounded queues (`size=N`) cap outstanding tasks: sync queues block `submit()`
 until space frees (natural backpressure), while `AsyncQueue.submit()` raises
-`QueueFullError`.
+`QueueFullError`. A sync task or lifecycle hook that re-enters its own full
+queue also raises `QueueFullError` instead of deadlocking its worker.
 
 Hooks give you a simple integration point for logging, metrics, and tracing:
 
@@ -446,6 +447,12 @@ Run Ruff:
 
 ```bash
 uv run ruff check .
+```
+
+Run the static type check:
+
+```bash
+uv run mypy
 ```
 
 Build the package:

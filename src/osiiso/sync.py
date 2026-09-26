@@ -16,8 +16,20 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .core import FailPolicy, QueueMode, TimeoutPolicy, _check_queue_args, _emit, _RateGate, _stop_task, _SubmitPlane, _Task, logger
-from .exceptions import ClosedError
+from .core import (
+    FailPolicy,
+    QueueMode,
+    TimeoutPolicy,
+    _check_queue_args,
+    _check_run_args,
+    _emit,
+    _RateGate,
+    _stop_task,
+    _SubmitPlane,
+    _Task,
+    logger,
+)
+from .exceptions import ClosedError, QueueFullError
 from .group import SyncTaskGroup
 from .handle import SyncTaskHandle
 from .options import TaskOptions
@@ -82,7 +94,7 @@ class _SyncQueue(_SubmitPlane):
         Args:
             auto_limit: Upper bound on auto-scaled workers, chosen by the subclass.
         """
-        _check_queue_args(workers, size, timeout, rate, burst)
+        _check_queue_args(workers, size, timeout, rate, burst, mode, fail_policy, on_timeout)
         self._ready: queue_mod.PriorityQueue[_Task] = queue_mod.PriorityQueue()
         self._workers = workers
         self._auto_limit = auto_limit
@@ -115,6 +127,8 @@ class _SyncQueue(_SubmitPlane):
         self._started = False
         self._running = False
         self._timed_out = False
+        self._publishing = 0
+        self._task_context = threading.local()
 
     @property
     def active_count(self) -> int:
@@ -126,7 +140,7 @@ class _SyncQueue(_SubmitPlane):
     def pending_count(self) -> int:
         """Tasks waiting to execute (queued or scheduled)."""
         with self._lock:
-            return self._outstanding - len(self._active)
+            return max(0, self._outstanding - len(self._active))
 
     @property
     def closed(self) -> bool:
@@ -145,7 +159,7 @@ class _SyncQueue(_SubmitPlane):
         """Snapshot of queue metrics: pending/active/scheduled/completed/workers/closed."""
         with self._lock:
             return {
-                "pending": self._outstanding - len(self._active),
+                "pending": max(0, self._outstanding - len(self._active)),
                 "active": len(self._active),
                 "scheduled": len(self._later),
                 "completed": len(self._results),
@@ -191,9 +205,11 @@ class _SyncQueue(_SubmitPlane):
             A summary of the tasks completed during this run (detached tasks excluded).
 
         Raises:
+            ValueError: If *timeout* or *fail_policy* is invalid.
             RuntimeError: If ``run()`` is already in progress.
             ~osiiso.ExecutionError: If *strict* and any task failed.
         """
+        _check_run_args(timeout, fail_policy)
         with self._lock:
             if self._running:
                 raise RuntimeError("run() is already in progress")
@@ -283,7 +299,7 @@ class _SyncQueue(_SubmitPlane):
         """
         current = threading.current_thread()
         with self._lock:
-            inside = any(w is current for w in self._threads.values())
+            inside = any(w is current for w in self._threads.values()) or getattr(self._task_context, "active", False)
         if inside:
             t = threading.Thread(target=self.shutdown, kwargs={"force": True}, daemon=True)
             t.start()
@@ -316,6 +332,7 @@ class _SyncQueue(_SubmitPlane):
             self._closed = False
             self._started = False
             self._timed_out = False
+            self._publishing = 0
             self._counter = itertools.count()
             self._wids = itertools.count(1)
             self._done_cond.notify_all()
@@ -380,6 +397,9 @@ class _SyncQueue(_SubmitPlane):
             self._check_accepting()
             if self._size:
                 while self._outstanding >= self._size:
+                    current = threading.current_thread()
+                    if any(w is current for w in self._threads.values()) or getattr(self._task_context, "active", False):
+                        raise QueueFullError("bounded queue is full; a queue task or hook cannot block on its own queue")
                     self._done_cond.wait()
                     self._check_accepting()
             t = self._new_task(fn, args, opts)
@@ -515,8 +535,13 @@ class _SyncQueue(_SubmitPlane):
                     value = self._execute(t, ctl, wctx)
                 except _Cancelled:
                     raise
-                except Exception as exc:
-                    retriable = not ctl.cancel_ev.is_set() and h.attempts <= o.retries and not (self._halt and not o.must_complete)
+                except BaseException as exc:
+                    retriable = (
+                        isinstance(exc, Exception)
+                        and not ctl.cancel_ev.is_set()
+                        and h.attempts <= o.retries
+                        and not (self._halt and not o.must_complete)
+                    )
                     if retriable:
                         h._mark_retrying()
                         _emit(self._on_retry, h, exc)
@@ -540,19 +565,26 @@ class _SyncQueue(_SubmitPlane):
 
         Ignores repeat calls for a task that already finished.
         """
-        if not h._mark_finished(result):
+        callbacks = h._store_result(result)
+        if callbacks is None:
             return
         fail_abort = False
         with self._lock:
+            self._publishing += 1
             self._results.append(result)
             self._outstanding -= 1
-            self._done_cond.notify_all()
             if result.status == "failed" and self._fail_policy == "fail_first" and not self._halt:
                 self._halt = True
                 fail_abort = True
-        if fail_abort:
-            self._abort_tasks(kill=False)
-        _emit(self._on_complete, result)
+        try:
+            if fail_abort:
+                self._abort_tasks(kill=False)
+            h._invoke_callbacks(callbacks)
+            _emit(self._on_complete, result)
+        finally:
+            with self._lock:
+                self._publishing -= 1
+                self._done_cond.notify_all()
 
     def _await_idle(self, timeout: float | None) -> bool:
         """Block until nothing is outstanding.
@@ -564,7 +596,7 @@ class _SyncQueue(_SubmitPlane):
             ``True`` if the queue went idle, ``False`` if *timeout* elapsed first.
         """
         with self._done_cond:
-            return self._done_cond.wait_for(lambda: self._outstanding == 0, timeout=timeout)
+            return self._done_cond.wait_for(lambda: self._outstanding == 0 and self._publishing == 0, timeout=timeout)
 
     def _cancel_task(self, task_id: str) -> bool:
         """Cancel one task wherever it currently sits: active, scheduled, or queued.

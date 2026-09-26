@@ -123,6 +123,9 @@ Start worker processes. Called automatically by `run()` and `__enter__`.
 Execute all pending tasks and return a [`RunSummary`](runsummary.md). **Blocks
 the calling thread.**
 
+**Raises:** `ValueError` for a non-positive `timeout` or unknown `fail_policy`;
+`RuntimeError` if `run()` is already in progress.
+
 ### `shutdown(*, force=False) -> None`
 
 Stop the queue and terminate all subprocesses.

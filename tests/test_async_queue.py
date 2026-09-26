@@ -22,6 +22,10 @@ async def slow(seconds):
     return "done"
 
 
+async def raise_keyboard_interrupt():
+    raise KeyboardInterrupt("stop")
+
+
 # -- Basic submission & execution ---------------------------------------------
 
 
@@ -412,6 +416,21 @@ class TestConstructorValidation:
         """AsyncQueue(timeout=-1) must reject negative timeouts."""
         with pytest.raises(ValueError, match="timeout must be > 0"):
             AsyncQueue(timeout=-1)
+
+    @pytest.mark.parametrize(
+        ("argument", "value"),
+        [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")],
+    )
+    def test_invalid_policy_values(self, argument, value):
+        with pytest.raises(ValueError, match=argument):
+            AsyncQueue(**{argument: value})
+
+    async def test_invalid_run_overrides(self):
+        q = AsyncQueue()
+        with pytest.raises(ValueError, match="timeout"):
+            await q.run(timeout=0)
+        with pytest.raises(ValueError, match="fail_policy"):
+            await q.run(fail_policy="ignore")
 
 
 # -- Map with dict entries -----------------------------------------------------
@@ -928,3 +947,56 @@ class TestFailFirstMustComplete:
         assert summary.failed == 1
         assert protected.status == "succeeded"
         assert expendable.status == "cancelled"
+
+
+class TestLifecycleRegressions:
+    async def test_base_exception_becomes_failed_result(self):
+        q = AsyncQueue(workers=1)
+        handle = q.submit(raise_keyboard_interrupt)
+        summary = await q.run()
+        assert summary.failed == 1
+        assert isinstance(handle.exception(), KeyboardInterrupt)
+
+    async def test_done_callback_observes_accounted_queue(self):
+        q = AsyncQueue(workers=1, size=1)
+        observed = []
+        followups = []
+        handle = q.submit(double, 1)
+
+        def on_done(_):
+            observed.append((len(q.results), q.pending_count))
+            followups.append(q.submit(double, 2))
+
+        handle.add_done_callback(on_done)
+        summary = await q.run()
+        assert observed == [(1, 0)]
+        assert summary.values == (2, 4)
+        assert followups[0].value() == 4
+
+    def test_reset_allows_reuse_on_a_new_event_loop(self):
+        q = AsyncQueue(workers=1)
+
+        async def run_once(value):
+            handle = q.submit(double, value)
+            await q.run()
+            return handle.value()
+
+        assert asyncio.run(run_once(2)) == 4
+        q.reset()
+        assert asyncio.run(run_once(3)) == 6
+
+    async def test_cancelling_pending_coroutine_closes_it(self):
+        q = AsyncQueue(workers=1)
+        coroutine = double(2)
+        handle = q.submit(coroutine)
+        assert handle.cancel()
+        assert coroutine.cr_frame is None
+
+    async def test_bare_awaitable_rejects_positional_arguments(self):
+        q = AsyncQueue()
+        coroutine = double(2)
+        try:
+            with pytest.raises(ValueError, match="positional arguments"):
+                q.submit(coroutine, 3)
+        finally:
+            coroutine.close()

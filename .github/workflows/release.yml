@@ -30,6 +30,9 @@ jobs:
       - name: Run Ruff
         run: ruff check .
 
+      - name: Run mypy
+        run: mypy
+
       - name: Run tests
         run: coverage run -m pytest
 

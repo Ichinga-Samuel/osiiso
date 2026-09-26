@@ -17,10 +17,11 @@ class ClosedError(OsiisoError):
 
 
 class QueueFullError(OsiisoError):
-    """Raised by :meth:`AsyncQueue.submit` when a bounded queue (``size > 0``) is full.
+    """Raised when a bounded queue cannot admit a task without blocking unsafely.
 
-    Sync queues (:class:`~osiiso.ThreadQueue`, :class:`~osiiso.ProcessQueue`)
-    block on submit instead of raising.
+    :class:`~osiiso.AsyncQueue` raises immediately whenever it is full. Sync
+    queues normally block for capacity, but raise for a reentrant submission
+    from one of their own tasks or hooks to prevent a self-deadlock.
     """
 
 

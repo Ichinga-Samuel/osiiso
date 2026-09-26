@@ -161,7 +161,7 @@ queue = osiiso.AsyncQueue(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `workers` | `int \| None` | `None` | Fixed worker count. `None` = auto-scale |
-| `size` | `int` | `0` | Max outstanding tasks (`0` = unbounded). Sync queues block `submit()` when full; `AsyncQueue` raises `QueueFullError` |
+| `size` | `int` | `0` | Max outstanding tasks (`0` = unbounded). Sync queues block external producers when full; reentrant sync submissions and `AsyncQueue` raise `QueueFullError` |
 | `timeout` | `float \| None` | `None` | Queue-level run timeout |
 | `mode` | `str` | `"finite"` | `"finite"` drains and stops; `"infinite"` runs until shutdown |
 | `fail_policy` | `str` | `"continue"` | `"continue"` or `"fail_first"` (spares `must_complete` tasks) |

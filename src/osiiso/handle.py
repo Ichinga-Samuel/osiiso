@@ -172,7 +172,7 @@ class _BaseHandle:
         """Call ``fn(self)``, logging (never propagating) exceptions."""
         try:
             fn(self)
-        except Exception:
+        except BaseException:
             logger.exception("done callback raised for task %s", self.name)
 
     def _mark_running(self) -> None:
@@ -195,18 +195,28 @@ class _BaseHandle:
         Returns:
             ``True`` if this call set the result, ``False`` if it was already set.
         """
+        callbacks = self._store_result(result)
+        if callbacks is None:
+            return False
+        self._invoke_callbacks(callbacks)
+        return True
+
+    def _store_result(self, result: TaskResult) -> tuple[Callable[[Any], Any], ...] | None:
+        """Publish *result* and return callbacks for the queue to invoke after accounting."""
         with self._lock:
             if self._result is not None:
-                return False
+                return None
             self._result = result
             self._status = result.status
             callbacks, self._callbacks = self._callbacks, None
             self._finish_locked()
         self._finish_unlocked()
-        if callbacks:
-            for cb in callbacks:
-                self._invoke_callback(cb)
-        return True
+        return tuple(callbacks or ())
+
+    def _invoke_callbacks(self, callbacks: tuple[Callable[[Any], Any], ...]) -> None:
+        """Invoke callbacks returned by :meth:`_store_result`."""
+        for callback in callbacks:
+            self._invoke_callback(callback)
 
     def _finish_locked(self) -> None:
         """Subclass hook run while the handle lock is held."""
@@ -262,6 +272,7 @@ class TaskHandle(_BaseHandle):
     def _finish_unlocked(self) -> None:
         """Resolve the snapshotted waiters on their own loops, skipping dead ones."""
         result = self._result
+        assert result is not None
         waiters, self._resolved = self._resolved, ()
         for w in waiters:
             loop = w.get_loop()

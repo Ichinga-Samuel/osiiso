@@ -192,7 +192,7 @@ class Checkpoint:
             Rows whose value cannot be decoded are omitted (and logged), so the
             task runs again rather than yielding a corrupted value.
         """
-        keys = list(keys)
+        keys = list(dict.fromkeys(keys))
         rows: list[tuple[str, Any, str]] = []
         with self._lock:
             self._ensure_open()

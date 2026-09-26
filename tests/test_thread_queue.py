@@ -6,7 +6,7 @@ from functools import partial
 
 import pytest
 
-from osiiso import ClosedError, ExecutionError, SyncTaskHandle, TaskOptions, ThreadQueue, iter_completed, tmap
+from osiiso import ClosedError, ExecutionError, QueueFullError, SyncTaskHandle, TaskOptions, ThreadQueue, iter_completed, tmap
 
 
 def double(x):
@@ -20,6 +20,10 @@ def fail_always(msg="boom"):
 def slow(seconds):
     time.sleep(seconds)
     return "done"
+
+
+def raise_keyboard_interrupt():
+    raise KeyboardInterrupt("stop")
 
 
 # -- Basic submission & execution ---------------------------------------------
@@ -311,6 +315,21 @@ class TestConstructorValidation:
         """ThreadQueue(timeout=-1) raises ValueError."""
         with pytest.raises(ValueError, match="timeout must be > 0"):
             ThreadQueue(timeout=-1)
+
+    @pytest.mark.parametrize(
+        ("argument", "value"),
+        [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")],
+    )
+    def test_invalid_policy_values(self, argument, value):
+        with pytest.raises(ValueError, match=argument):
+            ThreadQueue(**{argument: value})
+
+    def test_invalid_run_overrides(self):
+        q = ThreadQueue()
+        with pytest.raises(ValueError, match="timeout"):
+            q.run(timeout=0)
+        with pytest.raises(ValueError, match="fail_policy"):
+            q.run(fail_policy="ignore")
 
 
 # -- Type rejection ------------------------------------------------------------
@@ -733,3 +752,53 @@ class TestFailFirstMustComplete:
         assert summary.failed == 1
         assert protected.status == "succeeded"
         assert expendable.status == "cancelled"
+
+
+class TestLifecycleRegressions:
+    def test_base_exception_becomes_failed_result(self):
+        q = ThreadQueue(workers=1)
+        handle = q.submit(raise_keyboard_interrupt)
+        summary = q.run()
+        assert summary.failed == 1
+        assert isinstance(handle.exception(), KeyboardInterrupt)
+
+    def test_done_callback_can_submit_to_bounded_queue(self):
+        q = ThreadQueue(workers=1, size=1)
+        observed = []
+        followups = []
+        handle = q.submit(double, 1)
+
+        def on_done(_):
+            observed.append((len(q.results), q.pending_count))
+            followups.append(q.submit(double, 2))
+
+        handle.add_done_callback(on_done)
+        summary = q.run()
+        assert observed == [(1, 0)]
+        assert summary.values == (2, 4)
+        assert followups[0].value() == 4
+
+    def test_reentrant_submit_fails_instead_of_deadlocking(self):
+        q = ThreadQueue(workers=1, size=1)
+
+        def submit_from_task():
+            q.submit(double, 2)
+
+        handle = q.submit(submit_from_task)
+        summary = q.run()
+        assert summary.failed == 1
+        assert isinstance(handle.exception(), QueueFullError)
+
+    def test_cancel_from_own_task_does_not_deadlock(self):
+        q = ThreadQueue(workers=1)
+        shutdown_threads = []
+
+        def cancel_queue():
+            shutdown_threads.append(q.cancel())
+
+        handle = q.submit(cancel_queue)
+        q.start()
+        handle.wait(timeout=5)
+        shutdown_threads[0].join(timeout=5)
+        assert not shutdown_threads[0].is_alive()
+        assert q.closed

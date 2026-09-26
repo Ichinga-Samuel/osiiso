@@ -7,14 +7,12 @@ cancelled, so a returned tuple always lines up 1:1 with the input.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .asyncqueue import AsyncQueue
+from .checkpoint import Checkpoint
 from .processqueue import ProcessQueue
 from .threadqueue import ThreadQueue
-
-if TYPE_CHECKING:
-    from .checkpoint import Checkpoint
 
 
 async def amap(

@@ -60,6 +60,8 @@ nav:
   - Examples:
       - Feature Gallery: examples/feature-gallery.md
       - Hacker News Pipeline: examples/hacker-news-pipeline.md
+  - Internals:
+      - Codebase Walkthrough: internals.md
   - API Reference:
       - Overview: reference/index.md
       - AsyncQueue: reference/asyncqueue.md

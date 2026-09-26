@@ -14,10 +14,21 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from inspect import isawaitable, iscoroutinefunction
+from inspect import isawaitable, iscoroutine, iscoroutinefunction
 from typing import Any
 
-from .core import FailPolicy, QueueMode, TimeoutPolicy, _check_queue_args, _emit, _RateGate, _stop_task, _SubmitPlane, _Task
+from .core import (
+    FailPolicy,
+    QueueMode,
+    TimeoutPolicy,
+    _check_queue_args,
+    _check_run_args,
+    _emit,
+    _RateGate,
+    _stop_task,
+    _SubmitPlane,
+    _Task,
+)
 from .exceptions import ClosedError, QueueFullError
 from .group import TaskGroup
 from .handle import TaskHandle
@@ -85,7 +96,7 @@ class AsyncQueue(_SubmitPlane):
         on_retry: Callable[[TaskHandle, BaseException], Any] | None = None,
     ) -> None:
         """Configure the queue; see the class docstring for what each argument means."""
-        _check_queue_args(workers, size, timeout, rate, burst)
+        _check_queue_args(workers, size, timeout, rate, burst, mode, fail_policy, on_timeout)
         self._ready: asyncio.PriorityQueue[_Task] = asyncio.PriorityQueue()
         self._workers = workers
         self._auto_limit = max(4, min(32, (os.cpu_count() or 1) * 4))
@@ -128,7 +139,7 @@ class AsyncQueue(_SubmitPlane):
     @property
     def pending_count(self) -> int:
         """Tasks waiting to execute (queued or scheduled)."""
-        return self._outstanding - len(self._runners)
+        return max(0, self._outstanding - len(self._runners))
 
     @property
     def closed(self) -> bool:
@@ -194,9 +205,11 @@ class AsyncQueue(_SubmitPlane):
             A summary of the tasks completed during this run (detached tasks excluded).
 
         Raises:
+            ValueError: If *timeout* or *fail_policy* is invalid.
             RuntimeError: If ``run()`` is already in progress.
             ~osiiso.ExecutionError: If *strict* and any task failed.
         """
+        _check_run_args(timeout, fail_policy)
         if self._running:
             raise RuntimeError("run() is already in progress")
         self._running = True
@@ -295,6 +308,8 @@ class AsyncQueue(_SubmitPlane):
         self._drain_sentinels()
         self._results.clear()
         self._outstanding = 0
+        self._ready = asyncio.PriorityQueue()
+        self._idle = asyncio.Event()
         self._idle.set()
         self._wake = asyncio.Event()
         self._accepting = True
@@ -319,7 +334,7 @@ class AsyncQueue(_SubmitPlane):
         """
         loop = asyncio.get_running_loop()
         with self._bind_lock:
-            if self._loop is not None and self._loop is not loop and (self._worker_tasks or self._runners):
+            if self._loop is not None and self._loop is not loop and (self._worker_tasks or self._runners or self._timers):
                 raise RuntimeError("cannot switch event loops while running")
             self._loop = loop
             self._loop_tid = threading.get_ident()
@@ -339,8 +354,11 @@ class AsyncQueue(_SubmitPlane):
             raise ClosedError("queue is not accepting tasks")
         if self._size and self._outstanding >= self._size:
             raise QueueFullError(f"queue is full ({self._size} tasks outstanding)")
-        if isawaitable(fn) and opts.retries:
-            raise ValueError("a bare awaitable cannot be retried — submit a coroutine function instead")
+        if isawaitable(fn):
+            if args:
+                raise ValueError("positional arguments cannot be passed with a bare awaitable")
+            if opts.retries:
+                raise ValueError("a bare awaitable cannot be retried — submit a coroutine function instead")
         t = self._new_task(fn, args, opts)
         self._outstanding += 1
         self._idle.clear()
@@ -401,7 +419,7 @@ class AsyncQueue(_SubmitPlane):
                 if h.done():
                     continue
                 if self._halt and not t.opts.must_complete:
-                    self._record(h, make_result(h, "cancelled", message="cancelled during shutdown"))
+                    self._cancel_pending(t, message="cancelled during shutdown")
                     continue
                 runner = asyncio.create_task(self._attempts(t), name=f"osiiso-task-{h.task_id[:8]}")
                 self._runners[h.task_id] = (runner, t)
@@ -435,8 +453,10 @@ class AsyncQueue(_SubmitPlane):
                 _emit(self._on_start, h)
                 try:
                     value = await asyncio.wait_for(self._call(t), o.timeout)
-                except Exception as exc:
-                    if h.attempts <= o.retries and not (self._halt and not o.must_complete):
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    if isinstance(exc, Exception) and h.attempts <= o.retries and not (self._halt and not o.must_complete):
                         h._mark_retrying()
                         _emit(self._on_retry, h, exc)
                         if delay > 0:
@@ -473,14 +493,16 @@ class AsyncQueue(_SubmitPlane):
 
         Ignores repeat calls for a task that already finished.
         """
-        if not h._mark_finished(result):
+        callbacks = h._store_result(result)
+        if callbacks is None:
             return
         self._results.append(result)
         self._outstanding -= 1
-        if self._outstanding <= 0:
-            self._idle.set()
         if result.status == "failed" and self._fail_policy == "fail_first" and not self._halt:
             self._abort(kill=False)
+        h._invoke_callbacks(callbacks)
+        if self._outstanding <= 0:
+            self._idle.set()
         _emit(self._on_complete, result)
 
     def _cancel_task(self, task_id: str) -> bool:
@@ -511,12 +533,12 @@ class AsyncQueue(_SubmitPlane):
         if timed is not None:
             timer, t = timed
             timer.cancel()
-            self._record(t.handle, make_result(t.handle, "cancelled", message="cancelled before execution"))
+            self._cancel_pending(t)
             return True
         for t in self._dormant:
             if t.handle.task_id == task_id:
                 self._dormant.remove(t)
-                self._record(t.handle, make_result(t.handle, "cancelled", message="cancelled before execution"))
+                self._cancel_pending(t)
                 return True
         return self._drain_ready(kill=True, only={task_id}) > 0
 
@@ -544,7 +566,7 @@ class AsyncQueue(_SubmitPlane):
                 continue
             selected = only is None or t.handle.task_id in only
             if selected and (kill or not t.opts.must_complete):
-                self._record(t.handle, make_result(t.handle, "cancelled", message="cancelled before execution"))
+                self._cancel_pending(t)
                 cancelled += 1
             else:
                 kept.append(t)
@@ -563,15 +585,29 @@ class AsyncQueue(_SubmitPlane):
             if kill or not t.opts.must_complete:
                 timer.cancel()
                 self._timers.pop(task_id, None)
-                self._record(t.handle, make_result(t.handle, "cancelled", message="cancelled before execution"))
+                self._cancel_pending(t)
         for t in list(self._dormant):
             if kill or not t.opts.must_complete:
                 self._dormant.remove(t)
-                self._record(t.handle, make_result(t.handle, "cancelled", message="cancelled before execution"))
+                self._cancel_pending(t)
         self._drain_ready(kill=kill)
         for runner, t in list(self._runners.values()):
             if kill or not t.opts.must_complete:
                 runner.cancel()
+
+    def _cancel_pending(self, t: _Task, *, message: str = "cancelled before execution") -> None:
+        """Cancel a task that never started and release an owned bare awaitable."""
+        fn = t.fn
+        if iscoroutine(fn):
+            fn.close()
+        elif isawaitable(fn):
+            cancel = getattr(fn, "cancel", None)
+            close = getattr(fn, "close", None)
+            if callable(cancel):
+                cancel()
+            elif callable(close):
+                close()
+        self._record(t.handle, make_result(t.handle, "cancelled", message=message))
 
     async def _stop_workers(self) -> None:
         """Send one stop sentinel per worker, wait for them all to exit, and clear the queue of leftovers."""

@@ -85,10 +85,10 @@ queue; the three queues know about everything below them; `shortcuts` and
 2. A **worker** (coroutine or thread) pulls the task off the ready queue and
    runs the **attempt loop** (`_attempts`): rate-gate → run one attempt →
    on exception, maybe retry with backoff → produce exactly one outcome.
-3. The outcome goes through **`_record`**: the handle is resolved (waking
-   awaiters, firing done-callbacks), the `TaskResult` is appended, the
-   outstanding counter is decremented, and — at zero — the **idle signal**
-   fires.
+3. The outcome goes through **`_record`**: the handle is resolved, the
+   `TaskResult` is appended, and the outstanding counter is decremented.
+   Done-callbacks run only after that accounting, and — once callback-driven
+   submissions settle — the **idle signal** fires.
 4. `await q.run()` / `q.run()` is, at heart, "wait for the idle signal (with
    an optional timeout), then stop the workers and slice the results
    collected during this run into a `RunSummary`."
@@ -105,7 +105,7 @@ design is built on them:
 
 !!! important "Invariant 2 — every task is recorded exactly once"
     Every task ends in exactly one `_record(handle, result)` call.
-    `_record` is guarded by `handle._mark_finished()` returning `False` on a
+    `_record` is guarded by `handle._store_result()` returning `None` on a
     second call, so even if two code paths race to finish the same task
     (e.g. a cancel racing a completion), the outstanding counter is
     decremented exactly once.  If you ever add a new completion path, it
@@ -292,12 +292,13 @@ Writer methods (called only by queue engine code):
   records `_started_at` on the **first** attempt only.
 - `_mark_retrying()` — status `"retrying"` (attempts unchanged; the next
   `_mark_running` increments).
-- `_mark_finished(result) -> bool` — the linchpin.  Under `_lock`: if
-  already finished return `False` (this is what makes Invariant 2 hold);
-  otherwise store the result, set the final status, detach the callback
-  list, and call the subclass hook `_finish_locked()`.  After releasing the
-  lock, call `_finish_unlocked()` and then fire the callbacks.  Returns
-  `True` exactly once per handle, ever.
+- `_store_result(result)` — the linchpin. Under `_lock`, return `None` when
+  already finished; otherwise store the result, set the final status, detach
+  the callback list, and call the waiter hooks. The queue receives those
+  callbacks so it can update its own counters before invoking user code.
+- `_mark_finished(result) -> bool` wraps `_store_result` for standalone and
+  restored handles, invoking callbacks immediately and returning `True`
+  exactly once per handle.
 
 ### `TaskHandle` (async)
 
@@ -356,9 +357,10 @@ which users receive from the `@q.task()` decorator.
 - `_emit(cb, *args)` — invoke an optional user callback
   (`on_start`/`on_complete`/`on_retry`), logging any exception.  The rule it
   enforces: **user callbacks can never crash the engine**.
-- `_check_queue_args(workers, size, timeout, rate, burst)` — the shared
-  constructor validation (`size >= 0`, `workers > 0`, `timeout > 0`,
-  `rate > 0`, `burst >= 1`).
+- `_check_queue_args(...)` — shared constructor validation for numeric limits
+  and the `mode`, `fail_policy`, and `on_timeout` literals.
+- `_check_run_args(timeout, fail_policy)` — validates run-level overrides
+  before the queue mutates its lifecycle state.
 - `_fan(fn, entry)` — the element-interpretation rule for `map()`/`group()`:
   a `Mapping` becomes `functools.partial(fn, **entry)` with no args, a
   `tuple` is splatted as positional args, anything else is a single arg.
@@ -618,12 +620,14 @@ it cannot block the loop; if that returns an awaitable, await it too.
 ### `_record(h, result)` — the single completion sink
 
 ```python
-if not h._mark_finished(result): return        # Invariant 2
+callbacks = h._store_result(result)
+if callbacks is None: return                   # Invariant 2
 self._results.append(result)
 self._outstanding -= 1
-if self._outstanding <= 0: self._idle.set()
 if failed and fail_policy == "fail_first" and not self._halt:
     self._abort(kill=False)                    # spare must_complete
+h._invoke_callbacks(callbacks)                 # accounting is now visible
+if self._outstanding <= 0: self._idle.set()
 _emit(self._on_complete, result)
 ```
 
@@ -748,7 +752,8 @@ runner task).  Slots:
 ### The locking model — read this twice
 
 One `threading.RLock` (`self._lock`) guards **all** mutable state:
-`_threads`, `_active`, `_later`, `_results`, `_outstanding`, and every flag.
+`_threads`, `_active`, `_later`, `_results`, `_outstanding`, `_publishing`,
+and every flag.
 Two `Condition`s share that same lock:
 
 - `_done_cond` — notified on every `_record` (outstanding decrement) and on
@@ -759,10 +764,10 @@ Two `Condition`s share that same lock:
 
 House rules the code follows everywhere:
 
-1. **Never call user code under the lock** — `_emit(...)` and
-   `handle._mark_finished(...)`'s callback phase happen outside `with
-   self._lock`.  (`_record` appends/notifies under the lock, then emits
-   outside.)
+1. **Never call user code under the lock** — `_emit(...)` and handle callbacks
+   run outside `with self._lock`. `_publishing` keeps idle waiters asleep
+   during that gap, while the reduced outstanding count lets a callback
+   safely submit follow-up work to a bounded queue.
 2. **Never block under the lock** except via a `Condition.wait*`, which
    releases it.
 3. It is an `RLock` because helper methods re-acquire it (e.g. the timer
@@ -1258,7 +1263,7 @@ pytest runs with `asyncio_mode = "auto"` (async tests need no decorator).
   type stubs; keep signatures accurate.
 - **Optional extras**: `osiiso[uvloop]` (picked up automatically by
   `osiiso.run`), plus `docs` and `dev` extras for contributors.
-- **Lint/format**: ruff with `line-length = 135` and rules `B, E, F, I, UP`;
+- **Lint/format**: ruff with `line-length = 140` and rules `B, E, F, I, UP`;
   the formatter runs with `skip-magic-trailing-comma`.  Run both before
   committing (commands below).
 - **Docs**: mkdocs-material; this page is registered in `mkdocs.yml` under
@@ -1268,8 +1273,9 @@ pytest runs with `asyncio_mode = "auto"` (async tests need no decorator).
 
 ```bash
 uv sync --extra dev
-.venv/Scripts/python -m pytest tests/ -q        # ~22s, 312 tests
+.venv/Scripts/python -m pytest tests/ -q
 .venv/Scripts/python -m ruff check src/ && .venv/Scripts/python -m ruff format src/
+uv run mypy
 uv run --extra docs mkdocs build --strict        # docs site
 python examples/feature_gallery.py               # quick end-to-end smoke
 ```
