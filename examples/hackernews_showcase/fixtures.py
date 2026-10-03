@@ -148,13 +148,7 @@ USERS: dict[str, dict[str, object]] = {
         "about": "Writes about compilers and coordination.",
         "submitted": [1002, 1007],
     },
-    "linus": {
-        "id": "linus",
-        "created": 1_480_000_000,
-        "karma": 24_000,
-        "about": "Makes systems smaller.",
-        "submitted": [1003, 2003],
-    },
+    "linus": {"id": "linus", "created": 1_480_000_000, "karma": 24_000, "about": "Makes systems smaller.", "submitted": [1003, 2003]},
     "margaret": {
         "id": "margaret",
         "created": 1_470_000_000,

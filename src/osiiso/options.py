@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import math
+import numbers
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,7 +17,7 @@ class TaskOptions:
     fields as keyword arguments to ``submit()`` / ``map()`` / ``group()``.
 
     Attributes:
-        priority: Scheduling priority; lower values run first. Default ``3``.
+        priority: Scheduling priority, a finite int or float; lower values run first. Default ``3``.
         must_complete: If ``True``, the task survives timeouts, ``fail_first``
             aborts, and graceful cancellation. Only ``shutdown(force=True)``
             or an explicit ``handle.cancel()`` stops it.
@@ -56,8 +58,14 @@ class TaskOptions:
         """Validate the field ranges and the ``delay``/``run_at`` exclusivity.
 
         Raises:
+            TypeError: If ``priority`` is not a real number.
             ValueError: If a field is out of range or both scheduling fields are set.
         """
+        # Priorities are compared inside the queue's heap, so one incomparable value would break it.
+        if isinstance(self.priority, bool) or not isinstance(self.priority, numbers.Real):
+            raise TypeError(f"priority must be an int or float, not {type(self.priority).__name__}")
+        if not math.isfinite(self.priority):
+            raise ValueError("priority must be finite")
         if self.timeout is not None and self.timeout <= 0:
             raise ValueError("timeout must be > 0")
         if self.retries < 0:
@@ -101,11 +109,11 @@ def resolve_opts(opts: TaskOptions | None, overrides: dict[str, Any]) -> TaskOpt
     Raises:
         TypeError: If *overrides* contains a name that is not a TaskOptions field.
     """
-    unknown = set(overrides) - OPTION_FIELDS
-    if unknown:
-        raise TypeError(f"Unknown task option(s): {', '.join(sorted(unknown))}")
     if not overrides:
         return opts or _DEFAULT
+    unknown = overrides.keys() - OPTION_FIELDS
+    if unknown:
+        raise TypeError(f"Unknown task option(s): {', '.join(sorted(unknown))}")
     if opts is None:
         return TaskOptions(**overrides)
     return dataclasses.replace(opts, **overrides)

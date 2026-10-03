@@ -417,10 +417,7 @@ class TestConstructorValidation:
         with pytest.raises(ValueError, match="timeout must be > 0"):
             AsyncQueue(timeout=-1)
 
-    @pytest.mark.parametrize(
-        ("argument", "value"),
-        [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")],
-    )
+    @pytest.mark.parametrize(("argument", "value"), [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")])
     def test_invalid_policy_values(self, argument, value):
         with pytest.raises(ValueError, match=argument):
             AsyncQueue(**{argument: value})
@@ -606,10 +603,7 @@ class TestRunGuards:
             with pytest.raises(RuntimeError, match="run\\(\\) is already in progress"):
                 await q.run()
 
-        _, summary = await asyncio.gather(
-            try_second_run(),
-            q.run(),
-        )
+        _, summary = await asyncio.gather(try_second_run(), q.run())
         assert summary.ok
 
     async def test_start_on_closed_raises(self):
@@ -701,10 +695,7 @@ class TestResetDuringRun:
             with pytest.raises(RuntimeError, match="cannot reset during run\\(\\)"):
                 q.reset()
 
-        _, summary = await asyncio.gather(
-            try_reset(),
-            q.run(),
-        )
+        _, summary = await asyncio.gather(try_reset(), q.run())
         assert summary.ok
 
 
@@ -817,11 +808,11 @@ class TestRateLimit:
         async def mark():
             stamps.append(time.perf_counter())
 
-        q = AsyncQueue(workers=4, rate=5, burst=4)
+        q = AsyncQueue(workers=4, rate=1, burst=4)
         q.map(mark, [()] * 4)
         summary = await q.run()
         assert summary.ok
-        assert max(stamps) - min(stamps) < 0.5  # all four fit in the burst
+        assert max(stamps) - min(stamps) < 1.0  # all four fit in the burst; without it they span 3 s
 
     def test_invalid_rate_rejected(self):
         with pytest.raises(ValueError, match="rate must be > 0"):
@@ -1000,3 +991,159 @@ class TestLifecycleRegressions:
                 q.submit(coroutine, 3)
         finally:
             coroutine.close()
+
+
+# -- Engine regressions --------------------------------------------------------------------------
+
+
+class TestEngineRegressions:
+    async def test_fail_first_with_sibling_runner_does_not_hang(self):
+        # The failure aborts a sibling whose runner was created in the same loop
+        # iteration but had not taken its first step yet.
+        q = AsyncQueue(workers=2, fail_policy="fail_first")
+        q.submit(fail_always)
+        sibling = q.submit(double, 1)
+        summary = await asyncio.wait_for(q.run(), 5)
+        assert summary.failed == 1
+        assert sibling.done()
+        assert summary.total_submitted == 2
+
+    async def test_cancel_right_after_dequeue_does_not_hang(self):
+        q = AsyncQueue(workers=1)
+        handle = q.submit(double, 1)
+        await q.start()
+        await asyncio.sleep(0)  # The worker dequeues the task and creates its runner.
+        assert handle.cancel()
+        summary = await asyncio.wait_for(q.run(), 5)
+        assert handle.cancelled()
+        assert summary.cancelled == 1
+
+    async def test_timeout_runs_delayed_must_complete_with_auto_workers(self):
+        q = AsyncQueue()
+        handle = q.submit(slow, 0.05, delay=0.2, must_complete=True)
+        summary = await asyncio.wait_for(q.run(timeout=0.05), 5)
+        assert summary.timed_out
+        assert handle.value() == "done"
+
+    async def test_bulk_cancel_of_queued_tasks_is_linear(self):
+        q = AsyncQueue(workers=1)
+        group = q.group(double, range(20_000))
+        start = time.perf_counter()
+        assert group.cancel() == 20_000
+        # Linear takes well under a second; the old quadratic drain would take many minutes.
+        assert time.perf_counter() - start < 10.0
+        summary = await q.run()  # Nothing left to run: cancellations predate this run's window.
+        assert summary.total_submitted == 0
+        assert sum(r.status == "cancelled" for r in q.results) == 20_000
+        assert q.stats["pending"] == 0
+
+    async def test_cancelled_scheduled_task_leaves_no_timer(self):
+        q = AsyncQueue(workers=1)
+        await q.start()
+        handle = q.submit(double, 1, delay=30)
+        assert q.stats["scheduled"] == 1
+        assert handle.cancel()
+        assert q.stats["scheduled"] == 0
+        assert handle.cancelled()
+        await q.run()
+        assert q.stats["pending"] == 0
+
+    async def test_mapping_entries_are_named_after_the_function(self):
+        async with AsyncQueue(workers=1) as q:
+            handles = q.map(double, [{"x": 1}])
+            await q.run()
+        assert handles[0].name == "double"
+        assert handles[0].value() == 2
+
+    async def test_invalid_group_entry_submits_nothing(self):
+        q = AsyncQueue(workers=1)
+        with pytest.raises(TypeError, match="tuple"):
+            q.group([(double, 1), "not-a-tuple"])
+        assert q.pending_count == 0
+
+
+# -- Review findings -------------------------------------------------------------------------
+
+
+class TestReviewFindings:
+    async def test_cancelled_while_queued_never_runs_its_body(self):
+        ran = []
+
+        async def record(tag):
+            ran.append(tag)
+
+        q = AsyncQueue(workers=1)
+        handle = q.submit(record, "cancelled")
+        q.submit(record, "kept")
+        assert handle.cancel()
+        await q.run()
+        assert ran == ["kept"]
+        assert handle.cancelled()
+
+    async def test_join_waits_for_work_submitted_by_a_done_callback(self):
+        q = AsyncQueue(workers=1)
+        follow = []
+        first = q.submit(double, 1)
+        first.add_done_callback(lambda _: follow.append(q.submit(double, 2)))
+        await q.join()
+        assert follow[0].done()
+        assert follow[0].value() == 4
+        await q.shutdown()
+
+    async def test_run_fail_policy_override_applies_to_that_run_only(self):
+        q = AsyncQueue(workers=1)
+        q.submit(fail_always)
+        q.map(double, range(3))
+        first = await q.run(fail_policy="fail_first")
+        assert (first.failed, first.cancelled) == (1, 3)
+        q.submit(fail_always)
+        q.map(double, range(3))
+        second = await q.run()
+        assert (second.failed, second.succeeded) == (1, 3)
+
+    async def test_bounded_map_is_all_or_nothing(self):
+        q = AsyncQueue(workers=1, size=3)
+        q.submit(double, 0)
+        with pytest.raises(QueueFullError, match="nothing was submitted"):
+            q.map(double, [1, 2, 3])
+        assert q.pending_count == 1
+        assert len(q.map(double, [1, 2])) == 2
+        assert (await q.run()).succeeded == 3
+
+    async def test_bounded_group_is_all_or_nothing(self):
+        q = AsyncQueue(workers=1, size=2)
+        with pytest.raises(QueueFullError):
+            q.group([(double, 1), (double, 2), (double, 3)])
+        assert q.pending_count == 0
+
+    async def test_generated_group_ids_stay_unique_across_reset(self):
+        q = AsyncQueue(workers=1)
+        first = q.group(double, [1]).group_id
+        await q.run()
+        await q.shutdown()
+        q.reset()
+        assert q.group(double, [1]).group_id != first
+
+    async def test_async_callable_object_is_awaited_without_a_thread(self, monkeypatch):
+        class Doubler:
+            async def __call__(self, x):
+                return x * 2
+
+        async def no_threads(*args, **kwargs):
+            raise AssertionError("an async callable must not be sent to a thread")
+
+        monkeypatch.setattr(asyncio, "to_thread", no_threads)
+        async with AsyncQueue(workers=1) as q:
+            handle = q.submit(Doubler(), 21)
+            await q.run()
+        assert handle.value() == 42
+
+    async def test_non_numeric_priority_is_rejected_and_the_queue_stays_usable(self):
+        q = AsyncQueue(workers=1)
+        for i in range(3):
+            q.submit(double, i)
+        with pytest.raises(TypeError, match="priority"):
+            q.submit(double, 9, priority="high")
+        assert q.pending_count == 3
+        summary = await asyncio.wait_for(q.run(), 5)
+        assert sorted(summary.values) == [0, 2, 4]

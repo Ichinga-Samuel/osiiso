@@ -9,24 +9,22 @@ they are due.
 from __future__ import annotations
 
 import asyncio
-import itertools
-import os
 import threading
 import time
 from collections.abc import Callable
-from inspect import isawaitable, iscoroutine, iscoroutinefunction
-from typing import Any
+from inspect import isawaitable, iscoroutine
+from typing import Any, Self
 
 from .core import (
     FailPolicy,
     QueueMode,
     TimeoutPolicy,
-    _check_queue_args,
+    _auto_limit,
     _check_run_args,
     _emit,
-    _RateGate,
+    _is_async_callable,
+    _QueueBase,
     _stop_task,
-    _SubmitPlane,
     _Task,
 )
 from .exceptions import ClosedError, QueueFullError
@@ -36,7 +34,7 @@ from .options import TaskOptions
 from .result import RunSummary, TaskResult, make_result
 
 
-class AsyncQueue(_SubmitPlane):
+class AsyncQueue(_QueueBase[TaskHandle, TaskGroup]):
     """Asyncio task queue with priorities, retries, and graceful shutdown.
 
     Use as an async context manager: on ``__aexit__`` the queue drains
@@ -48,7 +46,8 @@ class AsyncQueue(_SubmitPlane):
             with the backlog up to ``min(32, cpu_count * 4)``.
         size: Maximum outstanding (queued + scheduled + running) tasks.
             ``0`` = unbounded.  When full, ``submit`` raises
-            :class:`~osiiso.QueueFullError`.
+            :class:`~osiiso.QueueFullError`, and a ``map()`` / ``group()``
+            that does not fit whole is refused without submitting anything.
         timeout: Default per-run time limit in seconds for :meth:`run`.
         mode: ``"finite"`` (default) — ``run()`` returns once all tasks finish;
             ``"infinite"`` — ``run()`` blocks until :meth:`shutdown`.
@@ -75,6 +74,12 @@ class AsyncQueue(_SubmitPlane):
         from the loop's thread (use :class:`~osiiso.SharedQueue` to submit
         from other threads).  ``handle.cancel()`` and ``queue.cancel()``
         are safe from any thread.
+
+        A plain (sync) callable runs on the event loop's **default executor**
+        via :func:`asyncio.to_thread`, which the rest of the application
+        shares; a per-task timeout abandons that thread rather than stopping
+        it.  Results accumulate across runs: a long-lived ``mode="infinite"``
+        queue should call :meth:`clear_results` periodically.
     """
 
     _group_cls = TaskGroup
@@ -96,40 +101,35 @@ class AsyncQueue(_SubmitPlane):
         on_retry: Callable[[TaskHandle, BaseException], Any] | None = None,
     ) -> None:
         """Configure the queue; see the class docstring for what each argument means."""
-        _check_queue_args(workers, size, timeout, rate, burst, mode, fail_policy, on_timeout)
-        self._ready: asyncio.PriorityQueue[_Task] = asyncio.PriorityQueue()
-        self._workers = workers
-        self._auto_limit = max(4, min(32, (os.cpu_count() or 1) * 4))
-        self._size = size
-        self._timeout = timeout
-        self._mode: QueueMode = mode
-        self._fail_policy: FailPolicy = fail_policy
-        self._on_timeout: TimeoutPolicy = on_timeout
-        self._gate = _RateGate(rate, burst) if rate is not None else None
-        self._on_start = on_start
-        self._on_complete = on_complete
-        self._on_retry = on_retry
-
-        self._counter = itertools.count()
-        self._wids = itertools.count(1)
+        super().__init__(
+            workers=workers,
+            size=size,
+            timeout=timeout,
+            mode=mode,
+            fail_policy=fail_policy,
+            on_timeout=on_timeout,
+            rate=rate,
+            burst=burst,
+            auto_limit=_auto_limit(4, 4),
+            on_start=on_start,
+            on_complete=on_complete,
+            on_retry=on_retry,
+        )
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
         self._runners: dict[str, tuple[asyncio.Task[None], _Task]] = {}
-        self._timers: dict[str, tuple[asyncio.TimerHandle, _Task]] = {}
-        self._dormant: list[_Task] = []
-        self._results: list[TaskResult] = []
-        self._outstanding = 0
-        self._idle = asyncio.Event()
-        self._idle.set()
-        self._wake = asyncio.Event()
-        self._accepting = True
-        self._halt = False
-        self._closed = False
-        self._started = False
-        self._running = False
-        self._timed_out = False
+        self._timers: dict[str, asyncio.TimerHandle] = {}
+        self._dormant: dict[str, _Task] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_tid: int | None = None
         self._bind_lock = threading.Lock()
+        self._new_primitives()
+
+    def _new_primitives(self) -> None:
+        """Create the loop-bound queue and events (again after :meth:`reset`, possibly for a new loop)."""
+        self._ready: asyncio.PriorityQueue[_Task] = asyncio.PriorityQueue()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._wake = asyncio.Event()
 
     @property
     def active_count(self) -> int:
@@ -140,16 +140,6 @@ class AsyncQueue(_SubmitPlane):
     def pending_count(self) -> int:
         """Tasks waiting to execute (queued or scheduled)."""
         return max(0, self._outstanding - len(self._runners))
-
-    @property
-    def closed(self) -> bool:
-        """``True`` after :meth:`shutdown` has completed."""
-        return self._closed
-
-    @property
-    def results(self) -> tuple[TaskResult, ...]:
-        """Snapshot of every :class:`~osiiso.TaskResult` accumulated so far."""
-        return tuple(self._results)
 
     @property
     def stats(self) -> dict[str, int | bool]:
@@ -163,7 +153,7 @@ class AsyncQueue(_SubmitPlane):
             "closed": self._closed,
         }
 
-    async def start(self) -> AsyncQueue:
+    async def start(self) -> Self:
         """Bind the running loop, arm pending timers, and spawn workers.
 
         Called automatically by :meth:`run` and ``__aenter__``.
@@ -180,10 +170,9 @@ class AsyncQueue(_SubmitPlane):
         self._halt = False
         self._timed_out = False
         self._started = True
-        if self._dormant:
-            dormant, self._dormant = self._dormant, []
-            for t in dormant:
-                self._arm(t)
+        dormant, self._dormant = self._dormant, {}
+        for t in dormant.values():
+            self._arm(t)
         self._spawn_workers()
         return self
 
@@ -267,10 +256,9 @@ class AsyncQueue(_SubmitPlane):
         self._closed = True
         self._wake.set()
 
-    async def __aenter__(self) -> AsyncQueue:
+    async def __aenter__(self) -> Self:
         """Start the queue and return it."""
-        await self.start()
-        return self
+        return await self.start()
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Drain outstanding work on a clean exit, or force-cancel it if the block raised."""
@@ -305,26 +293,11 @@ class AsyncQueue(_SubmitPlane):
         if self._worker_tasks:
             raise RuntimeError("cannot reset while workers are running — call shutdown() first")
         self._abort(kill=True)
-        self._drain_sentinels()
         self._results.clear()
-        self._outstanding = 0
-        self._ready = asyncio.PriorityQueue()
-        self._idle = asyncio.Event()
-        self._idle.set()
-        self._wake = asyncio.Event()
-        self._accepting = True
-        self._halt = False
-        self._closed = False
-        self._started = False
-        self._timed_out = False
-        self._counter = itertools.count()
-        self._wids = itertools.count(1)
+        self._reset_state()
+        self._new_primitives()
         self._loop = None
         self._loop_tid = None
-
-    def clear_results(self) -> None:
-        """Discard accumulated results to free memory."""
-        self._results.clear()
 
     def _bind_loop(self) -> None:
         """Bind the queue to the running loop and remember its thread.
@@ -348,10 +321,9 @@ class AsyncQueue(_SubmitPlane):
         Raises:
             ~osiiso.ClosedError: If the queue is not accepting tasks.
             ~osiiso.QueueFullError: If a bounded queue is already full.
-            ValueError: If a bare awaitable is submitted with retries (it can only be awaited once).
+            ValueError: If a bare awaitable is submitted with arguments or retries (it can only be awaited once).
         """
-        if self._closed or not self._accepting or self._halt:
-            raise ClosedError("queue is not accepting tasks")
+        self._check_accepting()
         if self._size and self._outstanding >= self._size:
             raise QueueFullError(f"queue is full ({self._size} tasks outstanding)")
         if isawaitable(fn):
@@ -362,42 +334,45 @@ class AsyncQueue(_SubmitPlane):
         t = self._new_task(fn, args, opts)
         self._outstanding += 1
         self._idle.clear()
-        if t.handle.scheduled_for is not None and t.handle.scheduled_for > time.perf_counter():
+        self._waiting[t.handle.task_id] = t
+        due = t.handle.scheduled_for
+        if due is not None and due > time.perf_counter():
             self._arm(t)
         else:
             self._ready.put_nowait(t)
-            if self._started:
-                self._spawn_workers()
+            self._spawn_workers()
         return t.handle
 
     def _arm(self, t: _Task) -> None:
         """Put a delayed task on a loop timer, parking it as dormant until the queue starts."""
+        tid = t.handle.task_id
         if not self._started or self._loop is None:
-            self._dormant.append(t)
+            self._dormant[tid] = t
             return
         delay = max(0.0, (t.handle.scheduled_for or 0.0) - time.perf_counter())
-        timer = self._loop.call_later(delay, self._release, t)
-        self._timers[t.handle.task_id] = (timer, t)
+        self._timers[tid] = self._loop.call_later(delay, self._release, t)
 
     def _release(self, t: _Task) -> None:
         """Timer callback: move a now-due task onto the ready queue."""
         self._timers.pop(t.handle.task_id, None)
-        if t.handle.done():
-            return
         self._ready.put_nowait(t)
         self._spawn_workers()
 
-    def _target_workers(self) -> int:
-        """How many workers should exist right now: the fixed count, or one per backlogged task."""
-        if self._workers is not None:
-            return self._workers
-        backlog = self._ready.qsize() + len(self._runners)
-        floor = 1 if self._mode == "infinite" else 0
-        return max(floor, min(self._auto_limit, backlog))
+    def _room(self) -> int | None:
+        """Free slots on a bounded queue (a full one raises), or ``None`` when unbounded."""
+        return self._size - self._outstanding if self._size else None
+
+    def _backlog(self) -> int:
+        """Tasks that are queued ready or running (scheduled ones excluded)."""
+        return len(self._waiting) - len(self._timers) - len(self._dormant) + len(self._runners)
 
     def _spawn_workers(self) -> None:
-        """Create worker coroutines until the target count is reached (no-op once halted)."""
-        if self._closed or self._halt or not self._started or self._loop is None:
+        """Create worker coroutines until the target count is reached.
+
+        Spawning stays allowed while halted, so ``must_complete`` work released
+        after an abort (for example by a timer) still finds a worker.
+        """
+        if self._closed or not self._started or self._loop is None:
             return
         target = self._target_workers()
         while len(self._worker_tasks) < target:
@@ -405,7 +380,10 @@ class AsyncQueue(_SubmitPlane):
             self._worker_tasks[wid] = self._loop.create_task(self._worker(wid), name=f"osiiso-worker-{wid}")
 
     async def _worker(self, wid: int) -> None:
-        """Pull ready tasks and run them until a stop sentinel arrives.
+        """Pull ready tasks and supervise each one's runner until a stop sentinel arrives.
+
+        A popped task that is no longer in ``_waiting`` was cancelled while
+        queued and is skipped.
 
         Args:
             wid: Worker id used for the asyncio task name and the worker registry.
@@ -416,7 +394,7 @@ class AsyncQueue(_SubmitPlane):
                 if t.fn is None:
                     return
                 h = t.handle
-                if h.done():
+                if self._waiting.pop(h.task_id, None) is None:
                     continue
                 if self._halt and not t.opts.must_complete:
                     self._cancel_pending(t, message="cancelled during shutdown")
@@ -432,6 +410,9 @@ class AsyncQueue(_SubmitPlane):
                         raise
                 finally:
                     self._runners.pop(h.task_id, None)
+                    if not h.done():
+                        # Cancelled before its first step, so _attempts never got to record it.
+                        self._record(h, make_result(h, "cancelled", message="cancelled"))
         finally:
             self._worker_tasks.pop(wid, None)
 
@@ -473,7 +454,7 @@ class AsyncQueue(_SubmitPlane):
 
     @staticmethod
     async def _call(t: _Task) -> Any:
-        """Perform one attempt: await an awaitable, await a coroutine function, or off-load a sync call to a thread.
+        """Perform one attempt: await an awaitable, await an async callable, or off-load a sync call to a thread.
 
         Returns:
             The task's return value, awaited if the sync call returned an awaitable.
@@ -481,7 +462,7 @@ class AsyncQueue(_SubmitPlane):
         fn = t.fn
         if isawaitable(fn):
             return await fn
-        if iscoroutinefunction(fn):
+        if _is_async_callable(fn):
             return await fn(*t.args)
         result = await asyncio.to_thread(fn, *t.args)
         if isawaitable(result):
@@ -518,9 +499,7 @@ class AsyncQueue(_SubmitPlane):
         return self._cancel_local(task_id)
 
     def _cancel_local(self, task_id: str) -> bool:
-        """Cancel a task on the loop thread, wherever it currently sits.
-
-        Checks the running, timed, dormant, and ready sets in turn.
+        """Cancel a task on the loop thread: stop its runner, or withdraw it if it has not started.
 
         Returns:
             ``True`` if the task was found and cancelled.
@@ -529,68 +508,31 @@ class AsyncQueue(_SubmitPlane):
         if entry is not None:
             entry[0].cancel()
             return True
-        timed = self._timers.pop(task_id, None)
-        if timed is not None:
-            timer, t = timed
+        t = self._waiting.get(task_id)
+        if t is None:
+            return False
+        self._withdraw(t)
+        return True
+
+    def _withdraw(self, t: _Task) -> None:
+        """Cancel a task that has not started, wherever it waits: timer, dormant, or ready queue."""
+        tid = t.handle.task_id
+        del self._waiting[tid]
+        timer = self._timers.pop(tid, None)
+        if timer is not None:
             timer.cancel()
-            self._cancel_pending(t)
-            return True
-        for t in self._dormant:
-            if t.handle.task_id == task_id:
-                self._dormant.remove(t)
-                self._cancel_pending(t)
-                return True
-        return self._drain_ready(kill=True, only={task_id}) > 0
-
-    def _drain_ready(self, *, kill: bool, only: set[str] | None = None) -> int:
-        """Cancel queued tasks and put the spared ones back.
-
-        Args:
-            kill: Also cancel ``must_complete`` tasks.
-            only: Restrict cancellation to these task ids (``None`` = every queued task).
-
-        Returns:
-            How many tasks were cancelled.
-        """
-        kept: list[_Task] = []
-        cancelled = 0
-        while True:
-            try:
-                t = self._ready.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if t.fn is None:
-                kept.append(t)
-                continue
-            if t.handle.done():
-                continue
-            selected = only is None or t.handle.task_id in only
-            if selected and (kill or not t.opts.must_complete):
-                self._cancel_pending(t)
-                cancelled += 1
-            else:
-                kept.append(t)
-        for t in kept:
-            self._ready.put_nowait(t)
-        return cancelled
+        self._dormant.pop(tid, None)
+        self._cancel_pending(t)
 
     def _abort(self, *, kill: bool) -> None:
-        """Halt the queue and cancel scheduled, queued, and running tasks.
+        """Halt the queue and cancel waiting and running tasks.
 
         Args:
             kill: Also cancel ``must_complete`` tasks, which are otherwise spared.
         """
         self._halt = True
-        for task_id, (timer, t) in list(self._timers.items()):
-            if kill or not t.opts.must_complete:
-                timer.cancel()
-                self._timers.pop(task_id, None)
-                self._cancel_pending(t)
-        for t in list(self._dormant):
-            if kill or not t.opts.must_complete:
-                self._dormant.remove(t)
-                self._cancel_pending(t)
-        self._drain_ready(kill=kill)
+        for t in [t for t in self._waiting.values() if kill or not t.opts.must_complete]:
+            self._withdraw(t)
         for runner, t in list(self._runners.values()):
             if kill or not t.opts.must_complete:
                 runner.cancel()
@@ -617,18 +559,15 @@ class AsyncQueue(_SubmitPlane):
                 self._ready.put_nowait(_stop_task(next(self._counter)))
             await asyncio.gather(*workers, return_exceptions=True)
             self._worker_tasks.clear()
-        self._drain_sentinels()
+        self._purge_ready()
         self._started = False
 
-    def _drain_sentinels(self) -> None:
-        """Discard unconsumed stop sentinels so a restarted worker does not exit at once."""
+    def _purge_ready(self) -> None:
+        """Drop leftover stop sentinels and withdrawn tasks, so a restarted worker neither exits at once nor skips stale entries."""
         kept: list[_Task] = []
-        while True:
-            try:
-                t = self._ready.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if t.fn is not None:
+        while not self._ready.empty():
+            t = self._ready.get_nowait()
+            if t.fn is not None and t.handle.task_id in self._waiting:
                 kept.append(t)
         for t in kept:
             self._ready.put_nowait(t)

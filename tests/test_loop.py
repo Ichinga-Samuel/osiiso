@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import warnings
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,11 +12,19 @@ import osiiso.loop as loop_module
 from osiiso.loop import _check_uvloop, run
 
 
+def _current_policy():
+    """The global event loop policy, without the 3.14+ deprecation warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return asyncio.get_event_loop_policy()
+
+
 class TestRun:
     """Tests for the run() convenience wrapper."""
 
     def test_basic_coroutine_returns_result(self):
         """run() executes a coroutine and returns its result."""
+
         async def hello():
             return "world"
 
@@ -24,6 +33,7 @@ class TestRun:
 
     def test_debug_enables_debug_mode(self):
         """When debug=True, asyncio runs in debug mode."""
+
         async def check_debug():
             return asyncio.get_event_loop().get_debug()
 
@@ -32,6 +42,7 @@ class TestRun:
 
     def test_debug_disabled_by_default(self):
         """When debug is not set, asyncio debug mode is off."""
+
         async def check_debug():
             return asyncio.get_event_loop().get_debug()
 
@@ -40,6 +51,7 @@ class TestRun:
 
     def test_use_uvloop_false_uses_stdlib(self):
         """use_uvloop=False runs with the standard asyncio loop."""
+
         async def get_loop_type():
             return type(asyncio.get_event_loop()).__name__
 
@@ -50,6 +62,7 @@ class TestRun:
     @patch.object(loop_module, "_check_uvloop", return_value=False)
     def test_use_uvloop_true_raises_when_unavailable(self, mock_check):
         """use_uvloop=True raises ImportError if uvloop is not installed."""
+
         async def noop():
             pass
 
@@ -63,21 +76,23 @@ class TestRun:
     @patch.object(loop_module, "_check_uvloop", return_value=False)
     def test_use_uvloop_none_falls_back_to_stdlib(self, mock_check):
         """use_uvloop=None (default) falls back to stdlib when uvloop is absent."""
+
         async def hello():
             return 42
 
         result = run(hello(), use_uvloop=None)
         assert result == 42
 
+    @pytest.mark.skipif(not hasattr(asyncio, "get_event_loop_policy"), reason="event loop policies no longer exist")
     def test_policy_restored_after_execution(self):
         """The event loop policy is not leaked after run() completes."""
-        policy_before = asyncio.get_event_loop_policy()
+        policy_before = _current_policy()
 
         async def noop():
             return 1
 
         run(noop(), use_uvloop=False)
-        policy_after = asyncio.get_event_loop_policy()
+        policy_after = _current_policy()
         # With use_uvloop=False the policy should not be changed at all
         assert type(policy_after) is type(policy_before)
 

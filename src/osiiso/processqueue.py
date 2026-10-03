@@ -1,8 +1,10 @@
 """ProcessQueue — process-backed task queue for CPU-bound work.
 
 Each worker owns a **persistent** subprocess: tasks are shipped over a pipe
-and results shipped back, so spawn cost is paid once per worker instead of
-once per task.  Timeouts and cancellation terminate the subprocess (it is
+and results shipped back, so spawn cost is paid once per worker per run
+instead of once per task.  A finite ``run()`` stops its workers when it ends,
+so the next ``run()`` spawns fresh subprocesses; a ``mode="infinite"`` queue
+keeps them for its whole life.  Timeouts and cancellation terminate the subprocess (it is
 respawned for the next task), which makes them effective even against
 tight native loops.
 
@@ -15,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
-import os
 import signal
 import threading
 import time
@@ -106,9 +107,14 @@ def _pool_main(conn: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
 
 
 class _Slot:
-    """One worker's persistent subprocess and its pipe."""
+    """One worker's persistent subprocess and its pipe.
 
-    __slots__ = ("_ctx", "_init", "_initargs", "proc", "conn", "lock")
+    A subprocess that has been sent ``terminate()`` is marked stale and
+    replaced on the next :meth:`ensure`, even if it has not died yet — so a
+    late interrupt can never hand the next task to a dying process.
+    """
+
+    __slots__ = ("_ctx", "_init", "_initargs", "proc", "conn", "lock", "stale")
 
     def __init__(self, ctx: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
         """Record how to spawn the subprocess; nothing starts until :meth:`ensure`.
@@ -124,17 +130,16 @@ class _Slot:
         self.proc: Any = None
         self.conn: Any = None
         self.lock = threading.Lock()
+        self.stale = False
 
     def ensure(self) -> None:
-        """Spawn (or respawn) the subprocess if it is not alive."""
+        """Spawn (or respawn) the subprocess unless a live, untouched one is ready."""
         with self.lock:
-            if self.proc is not None and self.proc.is_alive():
+            if self.proc is not None and not self.stale and self.proc.is_alive():
                 return
             self._close_locked(graceful=False)
             parent, child = self._ctx.Pipe()
-            proc = self._ctx.Process(
-                target=_pool_main, args=(child, self._init, self._initargs), name="osiiso-pool-worker", daemon=True
-            )
+            proc = self._ctx.Process(target=_pool_main, args=(child, self._init, self._initargs), name="osiiso-pool-worker", daemon=True)
             try:
                 proc.start()
             except BaseException:
@@ -142,11 +147,12 @@ class _Slot:
                 child.close()
                 raise
             child.close()
-            self.proc, self.conn = proc, parent
+            self.proc, self.conn, self.stale = proc, parent, False
 
     def terminate(self) -> None:
-        """Kill the subprocess (used by cancellation); safe from any thread."""
+        """Kill the subprocess (used by cancellation) and mark the slot for respawn; safe from any thread."""
         with self.lock:
+            self.stale = True
             p = self.proc
             if p is not None and p.is_alive():
                 try:
@@ -249,6 +255,8 @@ class ProcessQueue(_SyncQueue):
             summary = q.run()
     """
 
+    _auto_scale = (1, 1)
+
     def __init__(
         self,
         *,
@@ -277,7 +285,6 @@ class ProcessQueue(_SyncQueue):
             on_timeout=on_timeout,
             rate=rate,
             burst=burst,
-            auto_limit=max(1, min(32, os.cpu_count() or 1)),
             initializer=initializer,
             initargs=initargs,
             on_start=on_start,
@@ -295,7 +302,7 @@ class ProcessQueue(_SyncQueue):
         if isawaitable(fn):
             raise TypeError("process tasks must be callable, not awaitable")
 
-    def _worker_ctx(self) -> _Slot:
+    def _worker_ctx(self, wid: int) -> _Slot:
         """Give the worker its own subprocess slot (spawned lazily on first use)."""
         # The initializer runs inside the subprocess, not the coordinator thread.
         return _Slot(self._ctx, self._initializer, self._initargs)
@@ -325,12 +332,32 @@ class ProcessQueue(_SyncQueue):
             raise _Cancelled
         slot.ensure()
         ctl.slot = slot
+        try:
+            return self._exchange(t, ctl, slot)
+        finally:
+            ctl.slot = None
+
+    def _exchange(self, t: _Task, ctl: _Ctl, slot: _Slot) -> Any:
+        """Send one attempt down the slot's pipe and wait for the reply, the process's death, or the deadline.
+
+        Returns:
+            The task's return value.
+
+        Raises:
+            _Cancelled: If cancellation was requested.
+            TimeoutError: If ``opts.timeout`` elapsed.
+            RuntimeError: If the subprocess died or its reply could not be read.
+            Exception: Whatever the task itself raised.
+        """
         if ctl.cancel_ev.is_set():
             slot.terminate()
             slot.reap()
             raise _Cancelled
         conn, proc = slot.conn, slot.proc
-        conn.send((t.fn, t.args))
+        try:
+            conn.send((t.fn, t.args))
+        except OSError:
+            pass  # The subprocess already exited (e.g. its initializer failed); the wait below reports why.
         deadline = None if t.opts.timeout is None else time.perf_counter() + t.opts.timeout
         while True:
             remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())

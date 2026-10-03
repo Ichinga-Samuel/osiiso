@@ -21,7 +21,7 @@ from pathlib import Path
 import osiiso
 from osiiso import Checkpoint
 
-from .workflows import print_report, run_pipeline
+from .workflows import LIVE_RATE, print_report, run_pipeline
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,7 +36,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-checkpoint", action="store_true", help="Fetch everything every run.")
     parser.add_argument("--reset-checkpoint", action="store_true", help="Forget past fetches, then run.")
-    parser.add_argument("--online", action="store_true", help="Use the live Hacker News API instead of fixtures.")
+    parser.add_argument(
+        "--online", action="store_true", help=f"Use the live Hacker News API (at most {LIVE_RATE:g} requests/s) instead of fixtures."
+    )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
     return parser.parse_args()
 
@@ -50,12 +52,14 @@ def main() -> None:
         print_report(result)
         return
 
+    # --8<-- [start:checkpoint]
     # Opened around the pipeline so every completion callback has fired before it closes.
     with Checkpoint(args.checkpoint) as cp:
         if args.reset_checkpoint:
             print(f"Cleared {cp.clear()} checkpoint record(s).")
         result = osiiso.run(run_pipeline(args.limit, database=args.database, offline=not args.online, checkpoint=cp))
         print_report(result)
+    # --8<-- [end:checkpoint]
 
 
 if __name__ == "__main__":

@@ -147,9 +147,13 @@ class Checkpoint:
         self._lock = threading.Lock()
         self._closed = False
         self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
-        self._db.executescript(_SCHEMA)
+        try:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.executescript(_SCHEMA)
+        except BaseException:
+            self._db.close()
+            raise
 
     def __repr__(self) -> str:
         """Return ``Checkpoint('path', entries=N)``, or a closed marker."""
@@ -175,9 +179,7 @@ class Checkpoint:
         """``True`` if *key* has already completed under *namespace*."""
         with self._lock:
             self._ensure_open()
-            row = self._db.execute(
-                "SELECT 1 FROM completions WHERE namespace=? AND key=?", (namespace, key)
-            ).fetchone()
+            row = self._db.execute("SELECT 1 FROM completions WHERE namespace=? AND key=?", (namespace, key)).fetchone()
         return row is not None
 
     def lookup(self, namespace: str, keys: Iterable[str]) -> dict[str, Hit]:
@@ -200,8 +202,7 @@ class Checkpoint:
                 chunk = keys[start : start + _CHUNK]
                 holes = ",".join("?" * len(chunk))
                 rows += self._db.execute(
-                    f"SELECT key, value, encoding FROM completions WHERE namespace=? AND key IN ({holes})",
-                    (namespace, *chunk),
+                    f"SELECT key, value, encoding FROM completions WHERE namespace=? AND key IN ({holes})", (namespace, *chunk)
                 ).fetchall()
 
         found: dict[str, Hit] = {}
@@ -252,7 +253,6 @@ class Checkpoint:
             self._ensure_open()
             self._db.execute(
                 "INSERT OR REPLACE INTO completions (namespace, key, value, encoding, name, recorded_at) VALUES (?,?,?,?,?,?)",
-                # Wall clock, not perf_counter: this record has to outlive the process that wrote it.
                 (namespace, key, blob, encoding, name, time.time()),
             )
         return True

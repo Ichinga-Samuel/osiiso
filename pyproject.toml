@@ -30,6 +30,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
 dependencies = []
@@ -48,6 +49,7 @@ dev = [
     "mypy>=1.15",
     "pytest>=8.4.1",
     "pytest-asyncio>=1.1.0",
+    "pytest-timeout>=2.3",
     "ruff>=0.12.10",
 ]
 
@@ -74,6 +76,8 @@ osiiso = ["py.typed"]
 asyncio_default_fixture_loop_scope = "function"
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# A deadlock regression must fail the build, not hang it (on Windows the run stops at the first timeout).
+timeout = 120
 
 [tool.coverage.run]
 branch = true
@@ -99,7 +103,7 @@ split-on-trailing-comma = false
 
 [tool.mypy]
 python_version = "3.13"
-files = ["src"]
+files = ["src", "examples"]
 check_untyped_defs = true
 no_implicit_optional = true
 warn_redundant_casts = true

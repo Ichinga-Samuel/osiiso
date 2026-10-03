@@ -25,7 +25,15 @@ Because admission happens on the loop thread, error semantics are unchanged —
 the submitting thread, and the returned [`TaskHandle`](handles.md#taskhandle)
 is fully registered before the call returns.
 
-`map()` and `group()` marshal the whole batch in a single round-trip.
+`map()` and `group()` marshal the whole batch in a single round-trip. A
+submission to a queue that is already closed is refused on the calling thread,
+without the round-trip.
+
+!!! warning "Never block the loop on a producer"
+    A cross-thread submission waits for the loop to admit it. If the loop
+    thread is itself blocked waiting for that producer, for example with
+    `thread.join()` inside a coroutine, both wait forever. Await
+    `asyncio.to_thread(thread.join)` instead, so the loop stays free.
 
 ---
 

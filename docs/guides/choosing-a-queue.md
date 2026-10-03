@@ -103,7 +103,8 @@ with osiiso.ThreadQueue(workers=4) as q:
 
 - Only accepts sync callables (raises `TypeError` for coroutines)
 - Handles are **blocking**: `result = handle.wait(timeout=5)`
-- Additional constructor options: `initializer=None, initargs=()` (run once per worker thread)
+- Additional constructor options: `initializer=None, initargs=()` (run once in each thread
+  that executes tasks, so thread-local clients and connections it creates reach your tasks)
 
 ---
 

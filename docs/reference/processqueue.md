@@ -4,8 +4,10 @@
 subprocesses.
 
 Each worker owns a **persistent subprocess**: tasks are shipped over a pipe
-and results shipped back, so spawn cost is paid once per worker instead of
-once per task.  Timeouts and cancellation terminate the subprocess (it is
+and results shipped back, so spawn cost is paid once per worker per run
+instead of once per task. A finite `run()` stops its workers when it ends, so
+the next `run()` spawns fresh subprocesses; a `mode="infinite"` queue keeps
+them for its whole life.  Timeouts and cancellation terminate the subprocess (it is
 respawned for the next task), and a crashed worker is reported as that task's
 failure while the pool recovers automatically.  Pool subprocesses are
 daemonic, so task code must not spawn multiprocessing children of its own.

@@ -12,13 +12,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any
 
 from .asyncqueue import AsyncQueue
-from .checkpoint import Checkpoint
 from .exceptions import ClosedError
-from .group import TaskGroup
 from .handle import TaskHandle
 from .options import TaskOptions
 
@@ -56,69 +54,43 @@ class SharedQueue(AsyncQueue):
         loop; ``queue.cancel()`` and ``handle.cancel()`` are safe from any
         thread.  Avoid submitting from another *event loop's* thread — the
         round-trip would block that loop briefly.
+
+    Warning:
+        Never block the queue's own loop while a producer thread may be
+        submitting — for example by calling ``thread.join()`` inside a
+        coroutine.  The submission waits for the loop and the loop waits for
+        the thread, so both wait forever.  Await ``asyncio.to_thread(thread.join)``
+        instead.
     """
 
     def _enqueue(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> TaskHandle:
+        """Admit one task on the loop thread, marshaling the call there from any other thread.
+
+        A queue that is already closed is refused on the calling thread, without the round-trip.
+        """
+        self._check_accepting()
         return self._marshal(super()._enqueue, fn, args, opts)
 
-    def map(
-        self,
-        fn: Any,
-        iterable: Iterable[Any],
-        *,
-        opts: TaskOptions | None = None,
-        checkpoint: Checkpoint | None = None,
-        key: Callable[[Any], Any] | None = None,
-        namespace: str | None = None,
-        **overrides: Any,
-    ) -> list[TaskHandle]:
-        """Like :meth:`AsyncQueue.map`, but safe from any thread (one loop round-trip for the whole batch)."""
-        return self._marshal(
-            super().map,
-            fn,
-            iterable,
-            opts=opts,
-            checkpoint=checkpoint,
-            key=key,
-            namespace=namespace,
-            **overrides,
-        )
+    def _batch(self, call: Callable[..., Any], /, *args: Any) -> Any:
+        """Run a whole ``map()`` / ``group()`` in one loop round-trip rather than one per task."""
+        return self._marshal(call, *args)
 
-    def group(
-        self,
-        tasks: Any,
-        iterable: Iterable[Any] | None = None,
-        *,
-        group_id: str | None = None,
-        opts: TaskOptions | None = None,
-        checkpoint: Checkpoint | None = None,
-        key: Callable[[Any], Any] | None = None,
-        namespace: str | None = None,
-        **overrides: Any,
-    ) -> TaskGroup:
-        """Like :meth:`AsyncQueue.group`, but safe from any thread (one loop round-trip for the whole batch)."""
-        return self._marshal(
-            super().group,
-            tasks,
-            iterable,
-            group_id=group_id,
-            opts=opts,
-            checkpoint=checkpoint,
-            key=key,
-            namespace=namespace,
-            **overrides,
-        )
+    def _marshal(self, call: Callable[..., Any], /, *args: Any) -> Any:
+        """Run *call* on the queue's loop thread and block the caller until it returns.
 
-    def _marshal(self, call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        """Run *call* on the queue's loop thread and block the caller until it returns."""
+        Raises:
+            ~osiiso.ClosedError: If the loop stops before the call is processed.
+            Exception: Whatever *call* raised, re-raised at the call site.
+        """
         loop = self._loop
         if loop is None or not loop.is_running() or threading.get_ident() == self._loop_tid:
-            return call(*args, **kwargs)
+            return call(*args)
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
 
         def _commit() -> None:
+            """Loop-side half of the round-trip: run *call* and settle the caller's future."""
             try:
-                fut.set_result(call(*args, **kwargs))
+                fut.set_result(call(*args))
             except BaseException as exc:
                 fut.set_exception(exc)
 

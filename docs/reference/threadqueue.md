@@ -33,7 +33,7 @@ Accepts all the same parameters as [`AsyncQueue`](asyncqueue.md), plus:
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `initializer` | `callable` | `None` | Run once in each worker thread before it processes tasks |
+| `initializer` | `callable` | `None` | Run once in each thread that executes tasks, before its first task; thread-local state it sets up is visible to those tasks. A failure aborts the queue |
 | `initargs` | `tuple` | `()` | Arguments passed to `initializer` |
 
 Unlike `AsyncQueue`, a bounded `ThreadQueue` (`size > 0`) **blocks** `submit()`
@@ -41,9 +41,16 @@ until space frees instead of raising, giving natural backpressure. A task or
 lifecycle hook that submits back into its own full queue receives
 `QueueFullError` instead of deadlocking the worker.
 
-Cancellation and per-task timeouts are event-driven: a timed-out or cancelled
-attempt is *abandoned* — its sidecar thread keeps running in the background,
-but its outcome is discarded.
+Each worker runs its tasks on a dedicated execution thread that it reuses from
+task to task, so there is no per-task thread spawn. Cancellation and per-task
+timeouts are event-driven: a timed-out or cancelled attempt is *abandoned* — its
+thread keeps running it in the background with the outcome discarded, and the
+worker continues on a fresh execution thread (running `initializer` again
+there). Python cannot stop a thread, so an abandoned callable that never
+returns keeps its thread for the life of the process.
+
+`ThreadQueue` rejects async work at submission: awaitables, coroutine
+functions, and objects whose `__call__` is `async def`.
 
 !!! note "Sync callables only"
     `ThreadQueue` raises `TypeError` if you submit an awaitable or coroutine

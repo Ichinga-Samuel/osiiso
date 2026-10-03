@@ -87,10 +87,7 @@ class SQLiteStore:
 
     def save_metric(self, name: str, value: object) -> str:
         with self._lock, self._connection:
-            self._connection.execute(
-                "INSERT OR REPLACE INTO metrics (name, value) VALUES (?, ?)",
-                (name, str(value)),
-            )
+            self._connection.execute("INSERT OR REPLACE INTO metrics (name, value) VALUES (?, ?)", (name, str(value)))
         return name
 
     def counts(self) -> dict[str, int]:

@@ -26,6 +26,10 @@ Returned by `AsyncQueue.group()`. Async group with awaitable methods.
 
 Supports `len(group)` and `for h in group:` iteration.
 
+The async methods take no `timeout`. Bound them with `asyncio.timeout()` (for example
+`async with asyncio.timeout(30): summary = await group.wait()`), which raises `TimeoutError` and leaves unfinished tasks
+running.
+
 ---
 
 ## SyncTaskGroup

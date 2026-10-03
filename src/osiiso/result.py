@@ -7,6 +7,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .exceptions import ExecutionError
+
 TaskStatus = Literal["succeeded", "failed", "cancelled"]
 
 
@@ -59,7 +61,8 @@ class RunSummary:
         total_submitted: Total tasks covered by this summary.
         succeeded / failed / cancelled: Counts by final status.
         timed_out: ``True`` if the run was cut short by a timeout.
-        duration: Wall-clock seconds from run start to summary creation.
+        duration: Wall-clock seconds from run start to summary creation (or the span
+            of the results, for a summary built without a run start).
         results: Ordered tuple of every :class:`TaskResult` in this run.
     """
 
@@ -121,8 +124,6 @@ class RunSummary:
         Raises:
             ~osiiso.ExecutionError: Carrying the offending results.
         """
-        from .exceptions import ExecutionError
-
         bad = self.errors + (self.cancellations() if include_cancelled else ())
         if bad:
             raise ExecutionError(bad)
@@ -154,12 +155,17 @@ class RunSummary:
         print("\n".join(lines))
 
     @classmethod
-    def from_results(cls, results: list[TaskResult] | tuple[TaskResult, ...], *, run_start: float, timed_out: bool) -> RunSummary:
-        """Build a summary from collected results (internal factory).
+    def from_results(
+        cls, results: list[TaskResult] | tuple[TaskResult, ...], *, run_start: float | None = None, timed_out: bool = False
+    ) -> RunSummary:
+        """Build a summary from a sequence of results.
 
         Args:
-            results: The results covered by this summary, in submission order.
-            run_start: Monotonic timestamp the run began at.
+            results: The results covered by this summary; their order is kept.
+            run_start: ``time.perf_counter()`` timestamp the run began at. When given,
+                ``duration`` runs from it to now; when omitted, ``duration`` spans the
+                results themselves, from the earliest ``created_at`` to the latest
+                ``finished_at`` (0.0 for no results).
             timed_out: Whether the run was cut short by a timeout.
 
         Returns:
@@ -167,19 +173,26 @@ class RunSummary:
         """
         items = tuple(results)
         counts = Counter(r.status for r in items)
+        if run_start is not None:
+            duration = time.perf_counter() - run_start
+        elif items:
+            duration = max(0.0, max(r.finished_at for r in items) - min(r.created_at for r in items))
+        else:
+            duration = 0.0
         return cls(
             total_submitted=len(items),
             succeeded=counts["succeeded"],
             failed=counts["failed"],
             cancelled=counts["cancelled"],
             timed_out=timed_out,
-            duration=time.perf_counter() - run_start,
+            duration=duration,
             results=items,
         )
 
 
-def make_result(handle: Any, status: TaskStatus, *, value: Any = None, exception: BaseException | None = None,
-                message: str = "") -> TaskResult:
+def make_result(
+    handle: Any, status: TaskStatus, *, value: Any = None, exception: BaseException | None = None, message: str = ""
+) -> TaskResult:
     """Build a :class:`TaskResult` from a handle's current state (internal helper).
 
     Args:
@@ -209,7 +222,7 @@ def make_result(handle: Any, status: TaskStatus, *, value: Any = None, exception
         created_at=handle.created_at,
         started_at=started_at,
         finished_at=finished_at,
-        duration=(finished_at - started_at) if started_at else 0.0,
+        duration=0.0 if started_at is None else finished_at - started_at,
         message=message,
         metadata=handle.metadata,
     )

@@ -19,9 +19,10 @@ class ClosedError(OsiisoError):
 class QueueFullError(OsiisoError):
     """Raised when a bounded queue cannot admit a task without blocking unsafely.
 
-    :class:`~osiiso.AsyncQueue` raises immediately whenever it is full. Sync
-    queues normally block for capacity, but raise for a reentrant submission
-    from one of their own tasks or hooks to prevent a self-deadlock.
+    :class:`~osiiso.AsyncQueue` raises immediately whenever it is full, and
+    refuses a ``map()`` / ``group()`` that would not fit before submitting any
+    of it. Sync queues normally block for capacity, but raise for a reentrant
+    submission from one of their own tasks or hooks to prevent a self-deadlock.
     """
 
 

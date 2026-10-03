@@ -40,7 +40,8 @@ q.submit(work, 1)  # raises ClosedError
 ## QueueFullError
 
 Raised by `AsyncQueue.submit()` when a bounded queue (`size > 0`) already has
-`size` outstanding tasks. Sync queues normally block on `submit()`; a task or
+`size` outstanding tasks, and by `AsyncQueue.map()` / `group()` when the whole
+batch does not fit, in which case nothing is submitted. Sync queues normally block on `submit()`; a task or
 lifecycle hook that re-enters its own full sync queue raises instead, because
 blocking there would deadlock the worker that must free capacity.
 

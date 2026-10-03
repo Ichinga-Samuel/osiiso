@@ -36,7 +36,7 @@ after construction.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `priority` | `int` | `3` | Scheduling priority. Lower numbers run first. |
+| `priority` | `int \| float` | `3` | Scheduling priority. Lower numbers run first. Must be a finite number: anything else raises `TypeError` (or `ValueError` for NaN and infinity), because one incomparable value would break the queue's ordering. |
 | `must_complete` | `bool` | `False` | Protected from cancellation during graceful shutdown. |
 | `timeout` | `float \| None` | `None` | Per-task time limit in seconds. |
 | `retries` | `int` | `0` | Additional attempts after the initial failure. |

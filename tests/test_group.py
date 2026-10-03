@@ -15,42 +15,25 @@ from osiiso.result import TaskResult
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _async_handle(
-    task_id: str = "h1",
-    name: str = "task",
-    cancel_fn=None,
-) -> TaskHandle:
+
+def _async_handle(task_id: str = "h1", name: str = "task", cancel_fn=None) -> TaskHandle:
     """Create a TaskHandle with minimal defaults."""
     if cancel_fn is None:
+
         def cancel_fn(tid):
             return False
-    return TaskHandle(
-        task_id=task_id,
-        name=name,
-        priority=3,
-        must_complete=False,
-        created_at=time.perf_counter(),
-        cancel_fn=cancel_fn,
-    )
+
+    return TaskHandle(task_id=task_id, name=name, priority=3, must_complete=False, created_at=time.perf_counter(), cancel_fn=cancel_fn)
 
 
-def _sync_handle(
-    task_id: str = "s1",
-    name: str = "task",
-    cancel_fn=None,
-) -> SyncTaskHandle:
+def _sync_handle(task_id: str = "s1", name: str = "task", cancel_fn=None) -> SyncTaskHandle:
     """Create a SyncTaskHandle with minimal defaults."""
     if cancel_fn is None:
+
         def cancel_fn(tid):
             return False
-    return SyncTaskHandle(
-        task_id=task_id,
-        name=name,
-        priority=3,
-        must_complete=False,
-        created_at=time.perf_counter(),
-        cancel_fn=cancel_fn,
-    )
+
+    return SyncTaskHandle(task_id=task_id, name=name, priority=3, must_complete=False, created_at=time.perf_counter(), cancel_fn=cancel_fn)
 
 
 def _succeeded(task_id: str = "h1", value=42) -> TaskResult:
@@ -69,6 +52,7 @@ def _cancelled(task_id: str = "h1") -> TaskResult:
 # ===================================================================
 # TestTaskGroup (async)
 # ===================================================================
+
 
 class TestTaskGroup:
     """Async TaskGroup tests."""
@@ -194,6 +178,7 @@ class TestTaskGroup:
 # ===================================================================
 # TestSyncTaskGroup
 # ===================================================================
+
 
 class TestSyncTaskGroup:
     """Blocking SyncTaskGroup tests using threading."""
@@ -342,6 +327,7 @@ class TestSyncTaskGroup:
 # ---------------------------------------------------------------------------
 # Helper for threaded test
 # ---------------------------------------------------------------------------
+
 
 def group_wait_with_thread(h1, h2, timeout):
     """Wait on a SyncTaskGroup in the current thread."""

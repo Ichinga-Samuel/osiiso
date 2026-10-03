@@ -184,7 +184,7 @@ def _greet(name, greeting="Hello"):
 
 
 def _square(x):
-    return x ** 2
+    return x**2
 
 
 def _noop():
@@ -299,7 +299,7 @@ def _work_increment(x):
 
 
 def _square(x):
-    return x ** 2
+    return x**2
 
 
 class TestDecorator:
@@ -309,6 +309,7 @@ class TestDecorator:
         bound = q.task(retries=1)(_work_increment)
         h = bound(10)
         from osiiso import SyncTaskHandle
+
         assert isinstance(h, SyncTaskHandle)
         summary = q.run()
         assert summary.ok
@@ -422,10 +423,7 @@ class TestConstructorValidation:
         with pytest.raises(ValueError, match="workers must be > 0"):
             ProcessQueue(workers=0)
 
-    @pytest.mark.parametrize(
-        ("argument", "value"),
-        [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")],
-    )
+    @pytest.mark.parametrize(("argument", "value"), [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")])
     def test_invalid_policy_values(self, argument, value):
         with pytest.raises(ValueError, match=argument):
             ProcessQueue(**{argument: value})
@@ -543,7 +541,7 @@ class TestMustCompleteProcess:
     def test_must_complete_survives_timeout(self):
         """A must_complete task finishes even when the queue times out."""
         q = ProcessQueue(workers=2, on_timeout="complete")
-        q.submit(slow, 10)                              # will be cancelled
+        q.submit(slow, 10)  # will be cancelled
         h = q.submit(_important_work, must_complete=True)  # should survive
         summary = q.run(timeout=0.5)
         assert summary.timed_out
@@ -648,3 +646,29 @@ class TestLifecycleRegressions:
         summary = q.run()
         assert summary.failed == 1
         assert isinstance(handle.exception(), KeyboardInterrupt)
+
+
+def _fail_once_then_ok(marker):
+    import os
+
+    if not os.path.exists(marker):
+        open(marker, "w").close()
+        raise ValueError("first attempt fails")
+    return "ok"
+
+
+class TestSlotAfterInterrupt:
+    def test_cancel_during_retry_delay_does_not_poison_the_next_task(self, tmp_path):
+        # Cancelling during the retry delay used to terminate the idle subprocess;
+        # the next task could then be sent to that dying process and fail.
+        with ProcessQueue(workers=1) as q:
+            flaky = q.submit(_fail_once_then_ok, str(tmp_path / "m"), retries=1, retry_delay=5)
+            deadline = time.time() + 30
+            while flaky.status != "retrying" and time.time() < deadline:
+                time.sleep(0.01)
+            assert flaky.cancel()
+            follow = q.submit(_square, 7)
+            summary = q.run()
+        assert flaky.cancelled()
+        assert follow.value() == 49
+        assert summary.failed == 0

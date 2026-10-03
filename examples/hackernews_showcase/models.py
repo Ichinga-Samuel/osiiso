@@ -97,10 +97,4 @@ class UserRecord:
         return (self.id, self.created, self.karma, self.about, ",".join(str(i) for i in self.submitted))
 
     def asdict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "created": self.created,
-            "karma": self.karma,
-            "about": self.about,
-            "submitted": list(self.submitted),
-        }
+        return {"id": self.id, "created": self.created, "karma": self.karma, "about": self.about, "submitted": list(self.submitted)}

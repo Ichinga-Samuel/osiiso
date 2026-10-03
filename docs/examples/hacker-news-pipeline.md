@@ -4,6 +4,9 @@ The `examples/hackernews_showcase` project demonstrates a complete multi-backend
 pipeline using all three osiiso queue types. It fetches Hacker News data,
 persists it to SQLite, and runs CPU-bound analytics.
 
+Every code excerpt on this page is included straight from the example's source,
+so it always matches what runs.
+
 ---
 
 ## Run It
@@ -19,6 +22,10 @@ uv run python -m examples.hackernews_showcase --limit 6
 ```bash
 uv run python -m examples.hackernews_showcase --limit 20 --online
 ```
+
+Live requests are rate-limited to 20 per second, because the API is public and
+shared. `python -m examples.run_example` runs the same pipeline live for 100
+items, writing its database and checkpoint to the current directory.
 
 ### Resuming
 
@@ -47,77 +54,74 @@ graph LR
 
 ### Stage 1: Async Fetch
 
-`AsyncQueue` fetches feeds, items, and user profiles from the Hacker News API
-(or local fixtures):
+A single `AsyncQueue` fetches feeds, items, and user profiles from the Hacker
+News API (or local fixtures) in three rounds. The queue is rate-limited only when
+it talks to the live API:
 
 ```python
-feed_group = q.group(
-    [(client.feed, name) for name in ["top", "new", "best"]],
-    group_id="feeds",
-    opts=feed_opts,
-)
-await q.run(strict=True)
-feed_values = await feed_group.values()
+--8<-- "examples/hackernews_showcase/workflows.py:queue"
+```
+
+The feeds come first, and are deliberately not checkpointed:
+
+```python
+--8<-- "examples/hackernews_showcase/workflows.py:feeds"
 ```
 
 Items and users are fetched through a [`Checkpoint`](../reference/checkpoint.md),
 so a re-run only requests what is missing:
 
 ```python
-item_group = q.group(client.item, item_ids, opts=item_opts,
-                     checkpoint=checkpoint, namespace="hn-item")
-await q.run(strict=True)
-items = [dict(item) for item in await item_group.values()]
+--8<-- "examples/hackernews_showcase/workflows.py:items"
 ```
 
-The feeds are deliberately **not** checkpointed — "top stories" changes by the
-minute, so restoring a stale index would defeat the point of re-running.
+The user round uses the heterogeneous `group([(fn, *args), ...])` form, which
+needs an explicit namespace:
 
-**Features demonstrated:** priorities, retries, backoff, task timeouts, groups,
-maps, hooks, queue reset, and resumable fetches.
+```python
+--8<-- "examples/hackernews_showcase/workflows.py:users"
+```
+
+**Features demonstrated:** priorities, retries with backoff, per-task timeouts,
+a run timeout, a rate limit, groups, typed hooks, one queue serving several
+runs, and resumable fetches.
 
 !!! warning "Read values off the group, not the summary"
     Restored tasks never enter the queue, so they are absent from the
     [`RunSummary`](../reference/runsummary.md) but present on their handles.
-    With a checkpoint in play, take values from `group.values()` — using
+    With a checkpoint in play, take values from `group.values()`: reading
     `summary.values` would silently drop everything that was restored.
 
 ### Stage 2: Thread Persistence
 
-`ThreadQueue` writes items, users, and metrics to a SQLite database:
+`ThreadQueue` writes items, users, and a metric to a SQLite database:
 
 ```python
-item_group = q.group(
-    [(store.save_item, item) for item in items],
-    group_id="items",
-    opts=save_item,
-)
-q.submit(store.save_metric, "last_batch_items", len(items), must_complete=True)
-summary = q.run(strict=True)
+--8<-- "examples/hackernews_showcase/workflows.py:persist"
 ```
 
-**Features demonstrated:** blocking sync work, `must_complete` protection,
-delayed tasks, group values, and strict summaries.
+**Features demonstrated:** blocking sync work, `must_complete` protection, a
+delayed task, groups, and strict summaries.
 
 ### Stage 3: Process Analytics
 
-`ProcessQueue` runs CPU-bound analysis across subprocesses:
+`ProcessQueue` runs the CPU-bound analysis across subprocesses:
 
 ```python
-analytics_group = q.group(
-    [(summarize_scores, items), (keyword_counts, items)],
-    group_id="analytics",
-)
-q.map(rank_item, [(item,) for item in items], group_id="rankings")
-summary = q.run(strict=True)
+--8<-- "examples/hackernews_showcase/workflows.py:analyze"
 ```
 
 **Features demonstrated:** process-safe top-level functions, tuple-wrapped dict
-arguments, grouped summaries.
+arguments, and results read from groups in input order.
 
-!!! tip "Dict arguments in `map()`"
-    `map()` treats dictionaries as keyword argument mappings. When the dict
-    itself should be the positional argument, wrap it in a tuple: `(item,)`
+!!! tip "Dict arguments in `map()` and `group()`"
+    Both treat a dictionary element as keyword arguments. When the dict itself
+    should be the positional argument, wrap it in a tuple: `(item,)`.
+
+!!! note "Why the rankings come from a group"
+    `summary.values` lists results in *completion* order and mixes every task
+    of the run together. Giving the rankings their own group keeps them apart
+    from the other analytics and in input order.
 
 ---
 
@@ -132,6 +136,7 @@ arguments, grouped summaries.
 | `analytics.py` | Process-safe CPU functions (top-level) |
 | `workflows.py` | Queue orchestration across all three stages |
 | `__main__.py` | CLI entry point with `--limit`, `--online`, and checkpoint flags |
+| `../run_example.py` | The live pipeline for 100 items, resumable |
 
 ---
 
@@ -143,56 +148,33 @@ The checkpoint is opened around the whole pipeline, so it outlives every queue
 and closes only once all completion callbacks have fired:
 
 ```python
-with Checkpoint(args.checkpoint) as cp:
-    result = osiiso.run(run_pipeline(args.limit, database=args.database, checkpoint=cp))
+--8<-- "examples/hackernews_showcase/__main__.py:checkpoint"
 ```
 
-Counting restored records uses the `attempts == 0` marker — a result that never
-executed during this run:
+Counting restored records uses the `attempts == 0` marker: a restored result
+never executed during this run.
 
 ```python
-def _restored(group):
-    return sum(1 for h in group if h.done() and h.result().attempts == 0)
+--8<-- "examples/hackernews_showcase/workflows.py:restored"
 ```
 
-The heterogeneous user group carries a live callable in each entry, so it needs
-an explicit namespace and key:
+### One Queue, Several Runs
 
-```python
-q.group([(client.user, user_id) for user_id in user_ids],
-        checkpoint=checkpoint, namespace="hn-user", key=lambda entry: entry[1])
-```
-
-### Queue Reset Between Stages
-
-The async stage resets the queue between fetch rounds:
-
-```python
-await q.run(strict=True)
-feed_values = await feed_group.values()
-
-q.reset()  # Clear results, ready for next batch
-
-# Submit new tasks...
-await q.run(strict=True)
-```
+The async stage submits three rounds to the same queue and calls `run()` after
+each. Nothing needs resetting in between: every `run()` returns a summary of the
+work done during that run only. Reach for `reset()` only to reuse a queue after
+`shutdown()`, or on a different event loop.
 
 ### Protected Writes
 
-Critical database operations use `must_complete=True`:
+Critical database writes use `must_complete=True`, so a run timeout or a
+`fail_first` abort cannot cancel them halfway (see the persistence excerpt).
+
+### Typed Hooks for Observability
+
+Hooks receive typed objects: `on_complete` gets a `TaskResult`, and `on_retry`
+gets the `TaskHandle` plus the exception.
 
 ```python
-q.submit(store.save_metric, "last_batch_items", len(items), must_complete=True)
-```
-
-### Hooks for Observability
-
-The pipeline uses hooks to track execution:
-
-```python
-q = osiiso.AsyncQueue(
-    workers=8,
-    on_start=lambda h: print(f"  → {h.name}"),
-    on_complete=lambda r: print(f"  ✓ {r.name} ({r.duration:.3f}s)"),
-)
+--8<-- "examples/hackernews_showcase/workflows.py:hooks"
 ```

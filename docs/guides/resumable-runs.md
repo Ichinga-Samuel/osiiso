@@ -77,10 +77,21 @@ q.map(process, records, checkpoint=cp, key=lambda r: r["id"])
 If an input is not JSON-encodable and you did not pass `key=`, submission
 raises `TypeError` rather than silently producing a key that never matches.
 
+A tuple input is splatted into positional arguments, while a list input is
+passed as one argument, so their keys differ too: `(1, 2)` and `[1, 2]` never
+restore each other's results. JSON cannot tell the two apart *inside* an
+argument, though. If a nested tuple-versus-list difference changes what your
+function does, pass `key=`.
+
 ## Namespaces
 
 Each fan-out gets a namespace inside the store, defaulting to the callable's
-name. One file can track many different operations:
+name (looking through `functools.partial`, so `partial(fetch, session)` is
+namespaced as `"fetch"`). A lambda has no usable name, since every lambda is
+called `<lambda>`, so checkpointing one without `namespace=` raises
+`ValueError`. Two differently configured partials of the same function share
+the default namespace, so give each its own. One file can track many
+different operations:
 
 ```python
 with Checkpoint("pipeline.sqlite") as cp, ThreadQueue(workers=8) as q:

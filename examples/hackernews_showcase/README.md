@@ -10,19 +10,35 @@ Run it from the repository root:
 uv run python -m examples.hackernews_showcase --limit 6
 ```
 
-Use the live Hacker News API:
+Item and user fetches are checkpointed, so a second run restores them instead of
+fetching them again:
+
+```bash
+uv run python -m examples.hackernews_showcase --limit 6    # items restored: 0/6 (fetched 6)
+uv run python -m examples.hackernews_showcase --limit 6    # items restored: 6/6 (fetched 0)
+uv run python -m examples.hackernews_showcase --reset-checkpoint
+uv run python -m examples.hackernews_showcase --no-checkpoint
+```
+
+Use the live Hacker News API (rate-limited to 20 requests per second):
 
 ```bash
 uv run python -m examples.hackernews_showcase --limit 20 --online
 ```
 
+`python -m examples.run_example` runs the same pipeline against the live API for
+100 items, writing its database and checkpoint to the current directory.
+
 The project uses all three queue backends:
 
-- `AsyncQueue` fetches feeds, items, and users with priorities, retries, groups,
-  maps, hooks, timeouts, and `TaskOptions`.
+- `AsyncQueue` fetches feeds, items, and users with priorities, retries with
+  backoff, timeouts, a rate limit for the live API, groups, hooks, and
+  `TaskOptions`. One queue serves all three fetch rounds, and items and users
+  resume from a `Checkpoint`.
 - `ThreadQueue` persists fetched records into SQLite with `must_complete`
-  writes, delayed metrics, groups, handles, and strict summaries.
-- `ProcessQueue` ranks items and builds aggregate analytics in subprocesses.
+  writes, a delayed metric, groups, and strict summaries.
+- `ProcessQueue` ranks items and builds aggregate analytics in subprocesses,
+  reading every result off its group so values stay in input order.
 
 The modules are intentionally small:
 

@@ -11,6 +11,7 @@ from osiiso.result import RunSummary, TaskResult, make_result
 # Fixtures / helpers
 # ---------------------------------------------------------------------------
 
+
 def _make_task_result(
     *,
     task_id: str = "aaa",
@@ -51,11 +52,7 @@ def _make_task_result(
     )
 
 
-def _make_summary(
-    results: list[TaskResult],
-    *,
-    timed_out: bool = False,
-) -> RunSummary:
+def _make_summary(results: list[TaskResult], *, timed_out: bool = False) -> RunSummary:
     """Build a RunSummary from a list of TaskResult objects.
 
     Uses from_results to exercise the real aggregation logic, but patches
@@ -69,6 +66,7 @@ def _make_summary(
 # ===================================================================
 # TestTaskResult
 # ===================================================================
+
 
 class TestTaskResult:
     """Tests for the TaskResult frozen dataclass."""
@@ -139,6 +137,7 @@ class TestTaskResult:
 # TestRunSummary
 # ===================================================================
 
+
 class TestRunSummary:
     """Tests for the RunSummary frozen dataclass."""
 
@@ -146,10 +145,7 @@ class TestRunSummary:
 
     def test_ok_true_when_all_succeeded(self):
         """ok is True when there are no failures, cancellations, or timeouts."""
-        results = [
-            _make_task_result(task_id="1", status="succeeded"),
-            _make_task_result(task_id="2", status="succeeded"),
-        ]
+        results = [_make_task_result(task_id="1", status="succeeded"), _make_task_result(task_id="2", status="succeeded")]
         summary = _make_summary(results)
         assert summary.ok is True
 
@@ -164,17 +160,13 @@ class TestRunSummary:
 
     def test_ok_false_when_cancelled(self):
         """ok is False when cancelled > 0."""
-        results = [
-            _make_task_result(task_id="1", status="cancelled"),
-        ]
+        results = [_make_task_result(task_id="1", status="cancelled")]
         summary = _make_summary(results)
         assert summary.ok is False
 
     def test_ok_false_when_timed_out(self):
         """ok is False when timed_out is True, even with no failures."""
-        results = [
-            _make_task_result(task_id="1", status="succeeded"),
-        ]
+        results = [_make_task_result(task_id="1", status="succeeded")]
         summary = _make_summary(results, timed_out=True)
         assert summary.ok is False
 
@@ -288,13 +280,7 @@ class TestRunSummary:
 
     def test_display_error_with_attempts(self, capsys):
         """display shows attempt count for failed tasks with attempts > 1."""
-        r_fail = _make_task_result(
-            task_id="1",
-            name="flaky_task",
-            status="failed",
-            exception=RuntimeError("x"),
-            attempts=3,
-        )
+        r_fail = _make_task_result(task_id="1", name="flaky_task", status="failed", exception=RuntimeError("x"), attempts=3)
         summary = _make_summary([r_fail])
         summary.display()
         captured = capsys.readouterr()
@@ -303,13 +289,7 @@ class TestRunSummary:
 
     def test_display_error_with_message(self, capsys):
         """display shows the message when present on a failed result."""
-        r_fail = _make_task_result(
-            task_id="1",
-            name="bad_task",
-            status="failed",
-            exception=RuntimeError("x"),
-            message="RuntimeError: x",
-        )
+        r_fail = _make_task_result(task_id="1", name="bad_task", status="failed", exception=RuntimeError("x"), message="RuntimeError: x")
         summary = _make_summary([r_fail])
         summary.display()
         captured = capsys.readouterr()
@@ -336,10 +316,29 @@ class TestRunSummary:
         assert summary.duration == pytest.approx(5.0)  # 10.0 - 5.0
         assert len(summary.results) == 6
 
+    def test_from_results_without_run_start_spans_results(self):
+        """Without run_start, duration runs from the earliest created_at to the latest finished_at."""
+        results = [
+            _make_task_result(task_id="1", created_at=3.0, finished_at=4.0),
+            _make_task_result(task_id="2", created_at=1.0, finished_at=6.0),
+            _make_task_result(task_id="3", created_at=2.0, finished_at=5.0),
+        ]
+        summary = RunSummary.from_results(results)
+        assert summary.duration == pytest.approx(5.0)  # 6.0 - 1.0
+        assert summary.timed_out is False
+
+    def test_from_results_without_run_start_empty(self):
+        """Without run_start or results, duration is 0.0."""
+        summary = RunSummary.from_results([])
+        assert summary.duration == 0.0
+        assert summary.total_submitted == 0
+        assert summary.ok is True
+
 
 # ===================================================================
 # TestMakeResult
 # ===================================================================
+
 
 class TestMakeResult:
     """Tests for the make_result() factory function."""
@@ -404,13 +403,7 @@ class TestMakeResult:
             started_at=160.0,
         )
         exc = TypeError("oops")
-        result = make_result(
-            handle,
-            status="failed",
-            value=None,
-            exception=exc,
-            message="TypeError: oops",
-        )
+        result = make_result(handle, status="failed", value=None, exception=exc, message="TypeError: oops")
         assert result.task_id == "xyz789"
         assert result.name == "do_work"
         assert result.status == "failed"

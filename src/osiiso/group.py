@@ -8,12 +8,14 @@ import time
 from collections.abc import AsyncIterator, Iterable, Iterator
 from typing import Any
 
-from .handle import SyncTaskHandle, TaskHandle
+from .handle import SyncTaskHandle, TaskHandle, _BaseHandle
 from .result import RunSummary, TaskResult
 
 
 async def as_completed(handles: Iterable[TaskHandle]) -> AsyncIterator[TaskHandle]:
     """Yield async handles in completion order, fastest first.
+
+    Takes no timeout: wrap the loop in ``asyncio.timeout()``, which leaves unfinished tasks running.
 
     Args:
         handles: The handles to await.
@@ -58,7 +60,7 @@ def iter_completed(handles: Iterable[SyncTaskHandle], timeout: float | None = No
             raise TimeoutError("handles did not complete within timeout") from None
 
 
-class _GroupBase:
+class _GroupBase[H: _BaseHandle]:
     """State shared by both group flavours.
 
     Attributes:
@@ -68,12 +70,12 @@ class _GroupBase:
 
     __slots__ = ("group_id", "handles")
 
-    def __init__(self, group_id: str, handles: Iterable[Any]) -> None:
+    def __init__(self, group_id: str, handles: Iterable[H]) -> None:
         """Store *group_id* and freeze *handles* into a tuple."""
         self.group_id = group_id
-        self.handles = tuple(handles)
+        self.handles: tuple[H, ...] = tuple(handles)
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[H]:
         """Iterate over the group's handles in submission order."""
         return iter(self.handles)
 
@@ -90,7 +92,7 @@ class _GroupBase:
         return sum(1 for h in self.handles if h.cancel())
 
 
-class TaskGroup(_GroupBase):
+class TaskGroup(_GroupBase[TaskHandle]):
     """Async group handle returned by :meth:`AsyncQueue.group`."""
 
     async def wait(self) -> RunSummary:
@@ -114,7 +116,7 @@ class TaskGroup(_GroupBase):
         return as_completed(self.handles)
 
 
-class SyncTaskGroup(_GroupBase):
+class SyncTaskGroup(_GroupBase[SyncTaskHandle]):
     """Blocking group handle returned by :meth:`ThreadQueue.group` / :meth:`ProcessQueue.group`."""
 
     def wait(self, timeout: float | None = None) -> RunSummary:

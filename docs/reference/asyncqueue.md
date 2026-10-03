@@ -31,7 +31,7 @@ AsyncQueue(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `workers` | `int \| None` | `None` | Fixed worker count. `None` auto-scales up to `min(32, cpu_count × 4)` |
-| `size` | `int` | `0` | Max outstanding tasks (`0` = unbounded); `submit()` raises `QueueFullError` when full |
+| `size` | `int` | `0` | Max outstanding tasks (`0` = unbounded); `submit()` raises `QueueFullError` when full, and a `map()` / `group()` that does not fit whole is refused without submitting anything |
 | `timeout` | `float \| None` | `None` | Queue-level run timeout in seconds |
 | `mode` | `str` | `"finite"` | `"finite"` drains and stops; `"infinite"` runs until shutdown |
 | `fail_policy` | `str` | `"continue"` | `"continue"` records failures; `"fail_first"` cancels on first failure (spares `must_complete`) |
@@ -60,6 +60,13 @@ Submit a single task. Returns a [`TaskHandle`](handles.md#taskhandle).
 accepting tasks; [`QueueFullError`](exceptions.md#queuefullerror) if a bounded
 queue (`size > 0`) is full; `ValueError` if a bare awaitable is submitted with
 positional arguments or `retries > 0` (a spent coroutine cannot be re-awaited).
+
+A plain (sync) callable runs on the event loop's **default executor** through
+`asyncio.to_thread`, which the rest of your application shares. A per-task
+timeout abandons that thread rather than stopping it, so long-blocking sync
+work belongs on a [`ThreadQueue`](threadqueue.md). Results accumulate across
+runs, so a long-lived `mode="infinite"` queue should call `clear_results()`
+periodically.
 
 ### `map(fn, iterable, *, opts=None, checkpoint=None, key=None, namespace=None, **overrides) -> list[TaskHandle]`
 
@@ -154,6 +161,15 @@ Module-level helper; yields handles in completion order (fastest first):
 ```python
 async for handle in osiiso.as_completed(handles):
     print(handle.value())
+```
+
+It takes no `timeout`. To bound the loop, wrap it in `asyncio.timeout()`, which raises `TimeoutError` and leaves
+unfinished tasks running:
+
+```python
+async with asyncio.timeout(30):
+    async for handle in osiiso.as_completed(handles):
+        print(handle.value())
 ```
 
 ---

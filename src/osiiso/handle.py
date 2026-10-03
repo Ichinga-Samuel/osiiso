@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import CancelledError
 from logging import getLogger
 from typing import Any, Literal
@@ -242,7 +242,7 @@ class TaskHandle(_BaseHandle):
         self._waiters: set[asyncio.Future[TaskResult]] = set()
         self._resolved: tuple[asyncio.Future[TaskResult], ...] = ()
 
-    def __await__(self):
+    def __await__(self) -> Generator[Any, None, TaskResult]:
         """Delegate to :meth:`wait`, so ``await handle`` yields the result."""
         return self.wait().__await__()
 
@@ -270,18 +270,25 @@ class TaskHandle(_BaseHandle):
         self._waiters.clear()
 
     def _finish_unlocked(self) -> None:
-        """Resolve the snapshotted waiters on their own loops, skipping dead ones."""
+        """Resolve the snapshotted waiters, directly on this thread's loop and via ``call_soon_threadsafe`` elsewhere."""
+        waiters, self._resolved = self._resolved, ()
+        if not waiters:
+            return
         result = self._result
         assert result is not None
-        waiters, self._resolved = self._resolved, ()
+        try:
+            here: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
         for w in waiters:
             loop = w.get_loop()
-            if w.done() or loop.is_closed():
-                continue
-            try:
-                loop.call_soon_threadsafe(_resolve, w, result)
-            except RuntimeError:
-                continue
+            if loop is here:
+                _resolve(w, result)
+            elif not w.done() and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(_resolve, w, result)
+                except RuntimeError:
+                    continue
 
 
 def _resolve(waiter: asyncio.Future[TaskResult], result: TaskResult) -> None:

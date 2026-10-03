@@ -45,9 +45,4 @@ def summarize_scores(items: list[dict[str, Any]]) -> dict[str, float | int]:
     scores = [int(item.get("score") or 0) for item in items]
     if not scores:
         return {"count": 0, "min": 0, "max": 0, "average": 0.0}
-    return {
-        "count": len(scores),
-        "min": min(scores),
-        "max": max(scores),
-        "average": round(sum(scores) / len(scores), 2),
-    }
+    return {"count": len(scores), "min": min(scores), "max": max(scores), "average": round(sum(scores) / len(scores), 2)}

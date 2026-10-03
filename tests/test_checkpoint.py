@@ -1,5 +1,7 @@
 """Tests for Checkpoint — completion tracking keyed by input."""
 
+from functools import partial
+
 import pytest
 
 from osiiso import AsyncQueue, Checkpoint, ExecutionError, ProcessQueue, ThreadQueue, amap, pmap, tmap
@@ -289,6 +291,19 @@ class TestGroupForms:
         with ThreadQueue(workers=1) as q, pytest.raises(TypeError, match="must be a tuple"):
             q.group(["not-a-tuple"], checkpoint=store, namespace="etl")
 
+    def test_partials_of_one_function_get_distinct_keys(self, store):
+        with ThreadQueue(workers=2) as q:
+            grp = q.group([(partial(add, 1), 5), (partial(add, 100), 5)], checkpoint=store, namespace="etl")
+            q.run(strict=True)
+        assert grp.values() == (6, 105)
+        assert store.count("etl") == 2
+
+    def test_map_namespace_looks_through_partials(self, store):
+        with ThreadQueue(workers=1) as q:
+            q.map(partial(add, 1), [1, 2], checkpoint=store)
+            q.run(strict=True)
+        assert store.namespaces() == ("add",)
+
 
 class TestBoundTask:
     def test_bound_map_accepts_checkpoint(self, store):
@@ -351,3 +366,92 @@ class TestProcessQueue:
             grp = q.group(never_call, [2, 4], checkpoint=store, namespace="boom_on_odd")
             q.run(strict=True)
         assert grp.values() == (20, 40)
+
+
+class TestReviewFindings:
+    def test_list_and_tuple_inputs_do_not_share_a_key(self, store):
+        def count(*args):
+            return len(args)
+
+        with ThreadQueue(workers=1) as q:
+            q.map(count, [(1, 2)], checkpoint=store, namespace="n")
+            q.run(strict=True)
+        with ThreadQueue(workers=1) as q:
+            grp = q.group(count, [[1, 2]], checkpoint=store, namespace="n")
+            q.run(strict=True)
+        assert grp.values() == (1,)  # count([1, 2]): one argument, not the tuple's two
+        assert grp.handles[0].result().attempts == 1  # it ran; nothing was restored
+
+    def test_list_keys_carry_a_prefix_and_tuple_keys_do_not(self):
+        from osiiso.core import _task_key
+
+        assert _task_key([1, 2], None) == "list:[1,2]"
+        assert _task_key((1, 2), None) == "[1,2]"
+
+    def test_partial_binding_a_resource_is_checkpointable_and_resumes(self, store):
+        class Session:
+            pass
+
+        calls = []
+
+        def fetch(session, url):
+            calls.append(url)
+            return url.upper()
+
+        for _ in range(2):  # a fresh Session each run, as after a restart
+            with ThreadQueue(workers=2) as q:
+                grp = q.group([(partial(fetch, Session()), "a"), (partial(fetch, Session()), "b")], checkpoint=store, namespace="etl")
+                q.run(strict=True)
+            assert grp.values() == ("A", "B")
+        assert sorted(calls) == ["a", "b"]  # the second run restored both
+
+    def test_partial_binding_an_unsortable_dict_is_keyed_by_type(self, store):
+        from osiiso.core import _bound_value
+
+        def lookup(table, k):
+            return table[k]
+
+        # json.dumps accepts mixed key types, but canonical_key's sort_keys=True does not.
+        mixed = {1: "a", "b": 2}
+        assert _bound_value(mixed) == "<dict>"
+        with ThreadQueue(workers=1) as q:
+            grp = q.group([(partial(lookup, mixed), "b")], checkpoint=store, namespace="mixed")
+            q.run(strict=True)
+        assert grp.values() == (2,)
+        assert store.count("mixed") == 1
+
+    def test_lambda_needs_an_explicit_namespace(self, store):
+        with ThreadQueue(workers=1) as q, pytest.raises(ValueError, match="needs an explicit namespace"):
+            q.map(lambda x: x, [1], checkpoint=store)
+
+    def test_lambda_with_a_namespace_is_fine(self, store):
+        assert tmap(lambda x: x * 2, [1, 2], checkpoint=store, namespace="twice") == (2, 4)
+
+    def test_failed_setup_closes_the_connection(self, monkeypatch):
+        import sqlite3
+
+        closed = []
+
+        class BrokenConnection:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            def close(self):
+                closed.append(True)
+
+        monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: BrokenConnection())
+        with pytest.raises(sqlite3.OperationalError):
+            Checkpoint("unused.sqlite")
+        assert closed == [True]
+
+    async def test_bounded_async_batch_counts_only_inputs_that_will_run(self, store):
+        async def triple(x):
+            return x * 3
+
+        async with AsyncQueue(workers=1) as q:
+            q.group(triple, [1, 2], checkpoint=store, namespace="t")
+            await q.run(strict=True)
+        bounded = AsyncQueue(workers=1, size=1)
+        grp = bounded.group(triple, [1, 2, 3], checkpoint=store, namespace="t")  # only 3 needs a slot
+        await bounded.run(strict=True)
+        assert await grp.values() == (3, 6, 9)

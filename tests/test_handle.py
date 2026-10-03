@@ -14,6 +14,7 @@ from osiiso.result import TaskResult
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def _make_async_handle(
     *,
     task_id: str = "h1",
@@ -28,8 +29,10 @@ def _make_async_handle(
 ) -> TaskHandle:
     """Create a TaskHandle with sensible defaults."""
     if cancel_fn is None:
+
         def cancel_fn(tid):
             return False
+
     return TaskHandle(
         task_id=task_id,
         name=name,
@@ -57,8 +60,10 @@ def _make_sync_handle(
 ) -> SyncTaskHandle:
     """Create a SyncTaskHandle with sensible defaults."""
     if cancel_fn is None:
+
         def cancel_fn(tid):
             return False
+
     return SyncTaskHandle(
         task_id=task_id,
         name=name,
@@ -76,9 +81,7 @@ def _succeeded_result(task_id: str = "h1", name: str = "my_task", value=42) -> T
     return TaskResult(task_id=task_id, name=name, status="succeeded", value=value)
 
 
-def _failed_result(
-    task_id: str = "h1", name: str = "my_task", exception: BaseException | None = None
-) -> TaskResult:
+def _failed_result(task_id: str = "h1", name: str = "my_task", exception: BaseException | None = None) -> TaskResult:
     exc = exception or RuntimeError("boom")
     return TaskResult(task_id=task_id, name=name, status="failed", exception=exc, message=str(exc))
 
@@ -90,6 +93,7 @@ def _cancelled_result(task_id: str = "h1", name: str = "my_task") -> TaskResult:
 # ===================================================================
 # TestTaskHandle (async)
 # ===================================================================
+
 
 class TestTaskHandle:
     """Async TaskHandle lifecycle and method tests."""
@@ -271,6 +275,7 @@ class TestTaskHandle:
 # TestSyncTaskHandle
 # ===================================================================
 
+
 class TestSyncTaskHandle:
     """Blocking SyncTaskHandle tests using threading."""
 
@@ -418,6 +423,7 @@ class TestSyncTaskHandle:
 # Done callbacks & metadata
 # ===================================================================
 
+
 class TestDoneCallbacks:
     def test_callback_deferred_until_finish(self):
         h = _make_async_handle()
@@ -460,12 +466,50 @@ class TestHandleMetadata:
 
     def test_metadata_stored(self):
         h = TaskHandle(
-            task_id="m1",
-            name="task",
-            priority=3,
-            must_complete=False,
-            created_at=1.0,
-            cancel_fn=lambda tid: False,
-            metadata={"k": "v"},
+            task_id="m1", name="task", priority=3, must_complete=False, created_at=1.0, cancel_fn=lambda tid: False, metadata={"k": "v"}
         )
         assert h.metadata == {"k": "v"}
+
+
+class TestCrossThreadResolution:
+    """TaskHandle waiters resolve on their own loop, wherever the result is set."""
+
+    async def test_resolved_from_a_plain_thread(self):
+        h = _make_async_handle()
+        waiter = asyncio.ensure_future(h.wait())
+        await asyncio.sleep(0)
+        threading.Thread(target=h._mark_finished, args=(_succeeded_result(value=7),)).start()
+        result = await asyncio.wait_for(waiter, 5)
+        assert result.value == 7
+
+    def test_waiters_on_two_loops_both_resolve(self):
+        h = _make_async_handle()
+        values = []
+        waiting = threading.Barrier(3)
+
+        def wait_on_own_loop():
+            async def main():
+                task = asyncio.ensure_future(h.wait())
+                await asyncio.sleep(0)
+                waiting.wait()
+                return (await asyncio.wait_for(task, 5)).value
+
+            values.append(asyncio.run(main()))
+
+        threads = [threading.Thread(target=wait_on_own_loop) for _ in range(2)]
+        for t in threads:
+            t.start()
+        waiting.wait()
+        h._mark_finished(_succeeded_result(value=3))
+        for t in threads:
+            t.join(5)
+        assert values == [3, 3]
+
+    def test_waiter_on_a_closed_loop_is_skipped(self):
+        h = _make_async_handle()
+        loop = asyncio.new_event_loop()
+        waiter = loop.create_future()
+        h._waiters.add(waiter)
+        loop.close()
+        assert h._mark_finished(_succeeded_result())
+        assert not waiter.done()

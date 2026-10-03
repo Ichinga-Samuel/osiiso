@@ -138,3 +138,23 @@ class TestTaskOptionsExtended:
         # Verify defaults are also preserved
         assert replaced.must_complete is False
         assert replaced.detached is False
+
+
+class TestPriorityValidation:
+    @pytest.mark.parametrize("bad", ["high", None, True, [1]])
+    def test_non_numeric_priority_rejected(self, bad):
+        with pytest.raises(TypeError, match="priority must be an int or float"):
+            TaskOptions(priority=bad)
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_priority_rejected(self, bad):
+        with pytest.raises(ValueError, match="priority must be finite"):
+            TaskOptions(priority=bad)
+
+    def test_negative_and_float_priorities_accepted(self):
+        assert TaskOptions(priority=-1).priority == -1
+        assert TaskOptions(priority=2.5).priority == 2.5
+
+    def test_overrides_are_validated_too(self):
+        with pytest.raises(TypeError, match="priority"):
+            resolve_opts(None, {"priority": "high"})

@@ -198,3 +198,22 @@ class TestBackgroundLoop:
             q.cancel()
             runner.join(5)
         assert not runner.is_alive()
+
+
+class TestReviewFindings:
+    async def test_closed_queue_refuses_a_foreign_submit_without_the_loop(self):
+        q = SharedQueue(workers=1)
+        await q.start()
+        await q.shutdown()
+        outcome = []
+
+        def producer():
+            try:
+                q.submit(double, 1)
+            except ClosedError:
+                outcome.append("closed")
+
+        t = threading.Thread(target=producer)
+        t.start()
+        t.join(5)  # blocks the loop on purpose: refusing a closed queue must not need it
+        assert outcome == ["closed"]

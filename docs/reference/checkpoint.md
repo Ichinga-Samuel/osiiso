@@ -53,8 +53,8 @@ paying an fsync per task.
 | Parameter | Description |
 |-----------|-------------|
 | `checkpoint` | The `Checkpoint` to resume against |
-| `key` | Derives the checkpoint key from an element. Defaults to the element's canonical JSON — pass one when elements are not JSON-encodable, or are large |
-| `namespace` | Isolates this fan-out inside the store. Defaults to the name of the callable |
+| `key` | Derives the checkpoint key from an element. Defaults to the element's canonical JSON (list elements get a `list:` prefix, because a list is passed as one argument while a tuple is splatted). Pass one when elements are not JSON-encodable, or are large |
+| `namespace` | Isolates this fan-out inside the store. Defaults to the name of the callable (looking through `functools.partial`); required for a lambda |
 
 ```python
 q.map(fetch, urls, checkpoint=cp)                          # namespace "fetch"
@@ -76,7 +76,12 @@ quietly never resumes.
 ### Namespaces
 
 For `group([(fn, *args), ...])` — the heterogeneous form — the default key is
-the callable's *name* plus its arguments, and `namespace=` is **required**:
+the callable's *name* plus its arguments, and `namespace=` is **required**.
+For a `functools.partial`, the arguments it binds are part of the key too, so
+two differently configured partials of one function never share a key. A
+bound value that is not JSON-encodable, such as a session or client, is keyed
+by its type name. It is a resource rather than an input, and a new instance
+after a restart still resumes:
 
 ```python
 q.group([(extract, "db"), (load, dest)], checkpoint=cp, namespace="etl")

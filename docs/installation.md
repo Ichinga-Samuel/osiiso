@@ -63,3 +63,7 @@ Expected output:
  'TaskResult', 'RunSummary', 'OsiisoError', 'ClosedError', 'QueueFullError',
  'ExecutionError', 'run', 'amap', 'tmap', 'pmap']
 ```
+
+!!! note "Free-threaded Python"
+    osiiso is tested on the standard (GIL) builds of CPython 3.13 and 3.14.
+    The free-threaded builds (`3.13t`, `3.14t`) have not been validated yet.

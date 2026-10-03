@@ -5,6 +5,11 @@ repo_url: https://github.com/Ichinga-Samuel/osiiso
 repo_name: Ichinga-Samuel/osiiso
 copyright: Copyright &copy; 2026 Ichinga Samuel
 
+# The review guide links into src/ and tests/ so it can be read beside the code in the repository;
+# it is not part of the published site.
+exclude_docs: |
+  review-guide.md
+
 theme:
   name: material
   language: en
@@ -92,7 +97,10 @@ markdown_extensions:
   - pymdownx.inlinehilite
   - pymdownx.tabbed:
       alternate_style: true
-  - pymdownx.snippets
+  - pymdownx.snippets:
+      # The example pages include code straight from examples/; a moved file must fail the build.
+      check_paths: true
+      dedent_subsections: true
   - pymdownx.mark
   - pymdownx.critic
   - pymdownx.tasklist:

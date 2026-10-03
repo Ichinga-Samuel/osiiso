@@ -79,6 +79,17 @@ finally:
 
 Handles are yielded in **completion order** (fastest first), not submission order.
 
+`as_completed()` takes no `timeout`; like every async wait in osiiso, bound it with `asyncio.timeout()`:
+
+```python
+async with asyncio.timeout(30):
+    async for handle in osiiso.as_completed(handles):
+        print(handle.name, handle.value())
+```
+
+When the time runs out, the loop raises `TimeoutError`. Tasks that have not finished keep running; cancel them with
+`handle.cancel()` (or `group.cancel()`) if you no longer want them.
+
 For sync queues, `iter_completed()` is the blocking equivalent:
 
 ```python

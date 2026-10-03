@@ -49,7 +49,7 @@ It is dependency-free at runtime, typed with `py.typed`, and built around a pred
 - One-shot helpers: `amap()`, `tmap()`, and `pmap()` return ordered values.
 - Structured `RunSummary` and immutable `TaskResult` records with `metadata` passthrough.
 - Lifecycle hooks for `on_start`, `on_complete`, and `on_retry`.
-- Worker `initializer` support for threads and subprocesses.
+- Worker `initializer` support: runs in each task-executing thread (so thread-local clients reach tasks) or subprocess.
 - Optional `uvloop` integration through `osiiso.run()`.
 
 ## Installation
@@ -268,7 +268,7 @@ print(summary.values)
 ### ProcessQueue
 
 Each worker owns a **persistent subprocess** that is reused across tasks, so
-spawn cost is paid once per worker instead of once per task.  Timeouts and
+spawn cost is paid once per worker per run instead of once per task.  Timeouts and
 cancellation terminate the subprocess (it is respawned for the next task),
 and a crashed worker is reported as that task's failure while the pool
 recovers automatically.
@@ -388,19 +388,22 @@ q = osiiso.ThreadQueue(on_complete=completed)
 
 ## Examples
 
-Run the compact feature gallery:
+Run the feature tour. It covers every queue including `SharedQueue`, the
+failure and timeout policies, bounded queues and rate limits, the shortcuts, and
+resumable fan-out, all in a few seconds:
 
 ```bash
 uv run python examples/feature_gallery.py
 ```
 
-Run the complete Hacker News style showcase:
+Run the complete Hacker News style showcase. It uses offline fixtures, and a
+second run resumes from its checkpoint instead of fetching again:
 
 ```bash
 uv run python -m examples.hackernews_showcase --limit 6
 ```
 
-Use the live Hacker News API:
+Use the live Hacker News API (rate-limited to 20 requests per second):
 
 ```bash
 uv run python -m examples.hackernews_showcase --limit 20 --online
@@ -408,9 +411,12 @@ uv run python -m examples.hackernews_showcase --limit 20 --online
 
 The showcase uses all three backends:
 
-- `AsyncQueue` fetches feeds, items, and users.
+- `AsyncQueue` fetches feeds, items, and users, resuming from a `Checkpoint`.
 - `ThreadQueue` persists records into SQLite.
 - `ProcessQueue` ranks stories and computes keywords.
+
+Both examples run in the test suite (`tests/test_examples.py`) and are
+type-checked in CI, so they stay in step with the library.
 
 ## Documentation
 

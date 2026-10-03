@@ -1,5 +1,6 @@
 """Tests for the ThreadQueue."""
 
+import queue
 import threading
 import time
 from functools import partial
@@ -316,10 +317,7 @@ class TestConstructorValidation:
         with pytest.raises(ValueError, match="timeout must be > 0"):
             ThreadQueue(timeout=-1)
 
-    @pytest.mark.parametrize(
-        ("argument", "value"),
-        [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")],
-    )
+    @pytest.mark.parametrize(("argument", "value"), [("mode", "forever"), ("fail_policy", "ignore"), ("on_timeout", "wait")])
     def test_invalid_policy_values(self, argument, value):
         with pytest.raises(ValueError, match=argument):
             ThreadQueue(**{argument: value})
@@ -791,14 +789,218 @@ class TestLifecycleRegressions:
 
     def test_cancel_from_own_task_does_not_deadlock(self):
         q = ThreadQueue(workers=1)
-        shutdown_threads = []
+        handoff: queue.Queue[threading.Thread | None] = queue.Queue()
 
         def cancel_queue():
-            shutdown_threads.append(q.cancel())
+            handoff.put(q.cancel())
 
-        handle = q.submit(cancel_queue)
+        q.submit(cancel_queue)
         q.start()
-        handle.wait(timeout=5)
-        shutdown_threads[0].join(timeout=5)
-        assert not shutdown_threads[0].is_alive()
+        # The forced shutdown cancels this very task, so its handle can resolve before the body
+        # hands the thread back; wait for the hand-off itself rather than for the handle.
+        shutdown_thread = handoff.get(timeout=5)
+        assert shutdown_thread is not None
+        shutdown_thread.join(timeout=5)
+        assert not shutdown_thread.is_alive()
         assert q.closed
+
+
+# -- Engine regressions --------------------------------------------------------------------------
+
+
+class TestEngineRegressions:
+    def test_timeout_runs_delayed_must_complete_with_auto_workers(self):
+        q = ThreadQueue()
+        handle = q.submit(slow, 0.05, delay=0.2, must_complete=True)
+        result = []
+        runner = threading.Thread(target=lambda: result.append(q.run(timeout=0.05)), daemon=True)
+        runner.start()
+        runner.join(5)
+        assert not runner.is_alive(), "run() hung"
+        assert result[0].timed_out
+        assert handle.value() == "done"
+
+    def test_bulk_cancel_of_queued_tasks_is_linear(self):
+        q = ThreadQueue(workers=1)
+        group = q.group(double, range(20_000))
+        start = time.perf_counter()
+        assert group.cancel() == 20_000
+        # Linear takes well under a second; the old quadratic drain would take many minutes.
+        assert time.perf_counter() - start < 10.0
+        summary = q.run()  # Nothing left to run: cancellations predate this run's window.
+        assert summary.total_submitted == 0
+        assert sum(r.status == "cancelled" for r in q.results) == 20_000
+        assert q.stats["pending"] == 0
+
+    def test_cancelled_scheduled_task_is_not_counted(self):
+        q = ThreadQueue(workers=1)
+        handle = q.submit(double, 1, delay=30)
+        assert q.stats["scheduled"] == 1
+        assert handle.cancel()
+        assert q.stats["scheduled"] == 0
+        assert handle.cancelled()
+        q.run()
+        assert q.stats["pending"] == 0
+
+    def test_initializer_state_reaches_tasks(self):
+        local = threading.local()
+
+        def init(tag):
+            local.conn = tag
+
+        def read_conn():
+            return getattr(local, "conn", None)
+
+        with ThreadQueue(workers=2, initializer=init, initargs=("db",)) as q:
+            handles = q.map(read_conn, [()] * 6)
+            q.run()
+        assert [h.value() for h in handles] == ["db"] * 6
+
+    def test_execution_thread_is_reused_across_tasks(self):
+        with ThreadQueue(workers=1) as q:
+            handles = [q.submit(threading.get_ident) for _ in range(5)]
+            q.run()
+        assert len({h.value() for h in handles}) == 1
+
+    def test_timed_out_attempt_moves_to_a_fresh_initialized_thread(self):
+        inits = []
+        local = threading.local()
+
+        def init():
+            local.ready = True
+            inits.append(threading.get_ident())
+
+        def whoami():
+            return threading.get_ident(), getattr(local, "ready", False)
+
+        with ThreadQueue(workers=1, initializer=init) as q:
+            first = q.submit(whoami)
+            stuck = q.submit(slow, 1, timeout=0.05)
+            after = q.submit(whoami)
+            q.run()
+        assert isinstance(stuck.exception(), TimeoutError)
+        assert first.value()[1] and after.value()[1]
+        assert first.value()[0] != after.value()[0]
+        assert len(inits) == 2
+
+    def test_failing_initializer_aborts_the_queue(self):
+        def init():
+            raise RuntimeError("no db")
+
+        q = ThreadQueue(workers=1, initializer=init)
+        handles = q.map(double, [1, 2, 3])
+        summary = q.run()
+        assert summary.cancelled == 3
+        assert all(h.cancelled() for h in handles)
+
+    def test_mapping_entries_are_named_after_the_function(self):
+        with ThreadQueue(workers=1) as q:
+            handles = q.map(double, [{"x": 3}])
+            q.run()
+        assert handles[0].name == "double"
+        assert handles[0].value() == 6
+
+
+# -- Review findings -------------------------------------------------------------------------
+
+
+class TestReviewFindings:
+    def test_cancelled_while_queued_never_runs_its_body(self):
+        ran = []
+        q = ThreadQueue(workers=1)
+        handle = q.submit(ran.append, "cancelled")
+        q.submit(ran.append, "kept")
+        assert handle.cancel()
+        q.run()
+        assert ran == ["kept"]
+        assert handle.cancelled()
+
+    def test_join_waits_for_work_submitted_by_a_done_callback(self):
+        q = ThreadQueue(workers=1)
+        follow = []
+        first = q.submit(double, 1)
+        first.add_done_callback(lambda _: follow.append(q.submit(double, 2)))
+        q.join()
+        assert follow[0].done()
+        assert follow[0].value() == 4
+        q.shutdown()
+
+    def test_blocked_producer_wakes_when_one_slot_frees(self):
+        release = threading.Event()
+        q = ThreadQueue(workers=2, size=2)
+        q.submit(time.sleep, 0.01)
+        q.submit(release.wait, 10)
+        q.start()
+        admitted = threading.Event()
+
+        def producer():
+            q.submit(double, 1)
+            admitted.set()
+
+        threading.Thread(target=producer, daemon=True).start()
+        try:
+            assert admitted.wait(5), "the producer stayed blocked although a slot had freed"
+        finally:
+            release.set()
+            q.shutdown()
+
+    def test_claim_while_halting_cancels_only_ordinary_tasks(self):
+        q = ThreadQueue(workers=1)
+        ordinary = q.submit(double, 1)
+        protected = q.submit(double, 2, must_complete=True)
+        with q._lock:
+            q.start()
+            q._halt = True  # the window between fail_first setting _halt and withdrawing tasks
+        ordinary.wait(5)
+        protected.wait(5)
+        assert ordinary.cancelled()
+        assert ordinary.result().message == "cancelled during shutdown"
+        assert protected.value() == 4
+        with q._lock:
+            q._halt = False
+        q.shutdown()
+
+    def test_run_fail_policy_override_applies_to_that_run_only(self):
+        q = ThreadQueue(workers=1)
+        q.submit(fail_always)
+        q.map(double, range(3))
+        first = q.run(fail_policy="fail_first")
+        assert (first.failed, first.cancelled) == (1, 3)
+        q.submit(fail_always)
+        q.map(double, range(3))
+        second = q.run()
+        assert (second.failed, second.succeeded) == (1, 3)
+
+    def test_replacement_thread_initializer_failure_aborts_the_queue(self):
+        calls = []
+
+        def init():
+            calls.append(threading.get_ident())
+            if len(calls) > 1:
+                raise RuntimeError("database went away")
+
+        q = ThreadQueue(workers=1, initializer=init)
+        stuck = q.submit(time.sleep, 1, timeout=0.05)
+        after = q.submit(double, 1)
+        later = q.submit(double, 2)
+        q.run()
+        assert isinstance(stuck.exception(), TimeoutError)
+        assert "database went away" in str(after.exception())
+        assert later.cancelled()
+
+    def test_async_callable_object_is_rejected(self):
+        class Doubler:
+            async def __call__(self, x):
+                return x * 2
+
+        with pytest.raises(TypeError, match="coroutine functions"):
+            ThreadQueue().submit(Doubler(), 1)
+
+    def test_cancelled_far_future_tasks_do_not_accumulate(self):
+        q = ThreadQueue(workers=1)
+        handles = [q.submit(double, i, delay=3600) for i in range(1000)]
+        for h in handles:
+            h.cancel()
+        assert q.stats["scheduled"] == 0
+        assert len(q._later) <= 64
+        q.shutdown()
