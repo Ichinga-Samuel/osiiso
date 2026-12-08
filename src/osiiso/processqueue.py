@@ -8,26 +8,31 @@ keeps them for its whole life.  Timeouts and cancellation terminate the subproce
 respawned for the next task), which makes them effective even against
 tight native loops.
 
-Standard :mod:`multiprocessing` spawn semantics apply: on spawn platforms
-(Windows, macOS) a script that uses :class:`ProcessQueue` must guard its
-entry point with ``if __name__ == "__main__":``.
+Standard :mod:`multiprocessing` semantics apply: wherever subprocesses are
+spawned rather than forked (Windows, macOS, and Linux from Python 3.14) a
+script that uses :class:`ProcessQueue` must guard its entry point with
+``if __name__ == "__main__":``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import pickle
 import signal
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from inspect import isawaitable, iscoroutinefunction
 from multiprocessing import connection as mp_conn
 from multiprocessing.context import BaseContext
+from multiprocessing.reduction import ForkingPickler
 from typing import Any
 
-from .core import FailPolicy, QueueMode, TimeoutPolicy, _Task
+from .core import FailPolicy, QueueMode, TimeoutPolicy, _describe, _Task
 from .handle import SyncTaskHandle
+from .options import TaskOptions
 from .result import TaskResult
 from .sync import _Cancelled, _Ctl, _SyncQueue
 
@@ -51,13 +56,50 @@ async def _await(awaitable: Any) -> Any:
     return await awaitable
 
 
+class _RemoteTraceback(Exception):
+    """The traceback of an exception raised inside a pool subprocess, as text.
+
+    A traceback cannot cross the process boundary, so the parent attaches this
+    as the ``__cause__`` of the exception it re-raises: the subprocess's stack
+    is then printed above the parent's.
+    """
+
+    def __init__(self, text: str) -> None:
+        """Keep the formatted traceback *text*."""
+        super().__init__(text)
+        self.text = text
+
+    def __str__(self) -> str:
+        """Return the remote traceback, set off in triple quotes."""
+        return f'\n"""\n{self.text}"""'
+
+
+def _error_frame(exc: BaseException) -> tuple[str, tuple[BaseException, str]]:
+    """Build the reply for something that raised in the subprocess.
+
+    The exception travels with its formatted traceback.  One that does not
+    survive a pickle round-trip (a custom ``__init__`` signature, an
+    unpicklable attribute) is replaced by a :class:`RuntimeError` that names
+    it, so the parent always receives something it can raise.
+    """
+    text = "".join(traceback.format_exception(exc))
+    try:
+        pickle.loads(ForkingPickler.dumps(exc))
+    except Exception as why:
+        exc = RuntimeError(
+            f"task raised {type(exc).__qualname__}: {_describe(exc)} "
+            f"(the exception object could not be sent back from the worker process: {why!r})"
+        )
+    return "e", (exc, text)
+
+
 def _send_safe(conn: Any, payload: tuple[str, Any]) -> None:
     """Send *payload* over *conn*, degrading to an error frame when it will not pickle."""
     try:
         conn.send(payload)
     except Exception as exc:
         try:
-            conn.send(("e", RuntimeError(f"task result could not be pickled: {exc}")))
+            conn.send(("e", (RuntimeError(f"task result could not be pickled: {exc}"), None)))
         except Exception:
             pass
 
@@ -65,8 +107,11 @@ def _send_safe(conn: Any, payload: tuple[str, Any]) -> None:
 def _pool_main(conn: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
     """Entry point of a pool subprocess: run tasks from the pipe until told to stop.
 
-    Replies with ``("v", value)`` or ``("e", exception)`` per task, and exits on
-    a ``None`` message or a closed pipe.
+    A task arrives as ``(fn, args, ack)``.  With *ack* set (the attempt has a
+    time limit) the subprocess first replies ``("s", None)`` — "started" — so
+    that the limit measures the task and not this process's start-up.  It then
+    replies with ``("v", value)`` or ``("e", (exception, traceback_text))``,
+    and exits on a ``None`` message or a closed pipe.
 
     Args:
         conn: The child end of the pipe to the coordinating worker thread.
@@ -81,7 +126,7 @@ def _pool_main(conn: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
         try:
             initializer(*initargs)
         except BaseException as exc:
-            _send_safe(conn, ("e", exc))
+            _send_safe(conn, _error_frame(exc))
             conn.close()
             return
     while True:
@@ -92,15 +137,21 @@ def _pool_main(conn: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
         except BaseException as exc:
             # The message frame was consumed but its payload would not unpickle
             # (e.g. the callable lives in __main__). Report and keep serving.
-            _send_safe(conn, ("e", RuntimeError(f"could not unpickle task in worker (is the callable importable?): {exc!r}")))
+            error = RuntimeError(f"could not unpickle task in worker (is the callable importable?): {exc!r}")
+            _send_safe(conn, ("e", (error, "".join(traceback.format_exception(exc)))))
             continue
         if msg is None:
             break
-        fn, args = msg
+        fn, args, ack = msg
+        if ack:
+            try:
+                conn.send(("s", None))
+            except Exception:
+                return  # The parent is gone.
         try:
             value = _run_callable(fn, args)
         except BaseException as exc:
-            _send_safe(conn, ("e", exc))
+            _send_safe(conn, _error_frame(exc))
         else:
             _send_safe(conn, ("v", value))
     conn.close()
@@ -111,10 +162,12 @@ class _Slot:
 
     A subprocess that has been sent ``terminate()`` is marked stale and
     replaced on the next :meth:`ensure`, even if it has not died yet — so a
-    late interrupt can never hand the next task to a dying process.
+    late interrupt can never hand the next task to a dying process.  Attempts
+    are numbered, and an interrupt names the attempt it is aimed at, so one
+    that arrives after its attempt has finished cannot kill the next task.
     """
 
-    __slots__ = ("_ctx", "_init", "_initargs", "proc", "conn", "lock", "stale")
+    __slots__ = ("_ctx", "_init", "_initargs", "proc", "conn", "lock", "stale", "attempt")
 
     def __init__(self, ctx: Any, initializer: Any, initargs: tuple[Any, ...]) -> None:
         """Record how to spawn the subprocess; nothing starts until :meth:`ensure`.
@@ -131,6 +184,17 @@ class _Slot:
         self.conn: Any = None
         self.lock = threading.Lock()
         self.stale = False
+        self.attempt = 0
+
+    def advance(self) -> int:
+        """Move on to the next attempt number (called when an attempt begins and again when it ends).
+
+        Returns:
+            The new attempt number.
+        """
+        with self.lock:
+            self.attempt += 1
+            return self.attempt
 
     def ensure(self) -> None:
         """Spawn (or respawn) the subprocess unless a live, untouched one is ready."""
@@ -149,9 +213,15 @@ class _Slot:
             child.close()
             self.proc, self.conn, self.stale = proc, parent, False
 
-    def terminate(self) -> None:
-        """Kill the subprocess (used by cancellation) and mark the slot for respawn; safe from any thread."""
+    def terminate(self, attempt: int | None = None) -> None:
+        """Kill the subprocess (used by cancellation) and mark the slot for respawn; safe from any thread.
+
+        Args:
+            attempt: When given, act only if that attempt is still the one in flight.
+        """
         with self.lock:
+            if attempt is not None and attempt != self.attempt:
+                return
             self.stale = True
             p = self.proc
             if p is not None and p.is_alive():
@@ -293,14 +363,15 @@ class ProcessQueue(_SyncQueue):
         )
         self._ctx = context or multiprocessing.get_context()
 
-    def _validate_fn(self, fn: Any) -> None:
+    def _check_task(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> None:
         """Reject bare awaitables — process tasks must be picklable callables.
 
         Raises:
-            TypeError: If *fn* is an awaitable.
+            TypeError: If *fn* is an awaitable, or is not callable.
         """
         if isawaitable(fn):
             raise TypeError("process tasks must be callable, not awaitable")
+        super()._check_task(fn, args, opts)
 
     def _worker_ctx(self, wid: int) -> _Slot:
         """Give the worker its own subprocess slot (spawned lazily on first use)."""
@@ -331,14 +402,19 @@ class ProcessQueue(_SyncQueue):
         if ctl.cancel_ev.is_set():
             raise _Cancelled
         slot.ensure()
-        ctl.slot = slot
+        ctl.slot = (slot, slot.advance())
         try:
             return self._exchange(t, ctl, slot)
         finally:
             ctl.slot = None
+            slot.advance()  # An interrupt still on its way for this attempt now matches nothing.
 
     def _exchange(self, t: _Task, ctl: _Ctl, slot: _Slot) -> Any:
         """Send one attempt down the slot's pipe and wait for the reply, the process's death, or the deadline.
+
+        The deadline is armed when the subprocess reports that it has started
+        the attempt, so interpreter start-up, imports, and the initializer are
+        not charged to the task's time limit.
 
         Returns:
             The task's return value.
@@ -354,24 +430,37 @@ class ProcessQueue(_SyncQueue):
             slot.reap()
             raise _Cancelled
         conn, proc = slot.conn, slot.proc
+        timeout = t.opts.timeout
         try:
-            conn.send((t.fn, t.args))
+            conn.send((t.fn, t.args, timeout is not None))
         except OSError:
             pass  # The subprocess already exited (e.g. its initializer failed); the wait below reports why.
-        deadline = None if t.opts.timeout is None else time.perf_counter() + t.opts.timeout
+        deadline: float | None = None
         while True:
             remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
             ready = mp_conn.wait([conn, proc.sentinel], timeout=remaining)
             if conn in ready:
                 try:
-                    kind, payload = conn.recv()
+                    frame = conn.recv_bytes()
                 except Exception:
                     code = slot.reap()
                     if ctl.cancel_ev.is_set():
                         raise _Cancelled from None
                     raise RuntimeError(f"worker process died (exit code {code})") from None
+                try:
+                    kind, payload = pickle.loads(frame)
+                except Exception as exc:
+                    # The frame arrived whole, so the subprocess is healthy: only its payload will not rebuild here.
+                    raise RuntimeError(f"task result could not be unpickled in the parent process: {exc!r}") from exc
+                if kind == "s":
+                    if timeout is not None:
+                        deadline = time.perf_counter() + timeout
+                    continue
                 if kind == "e":
-                    raise payload
+                    error, remote_traceback = payload
+                    if remote_traceback is not None:
+                        error.__cause__ = _RemoteTraceback(remote_traceback)
+                    raise error
                 return payload
             if proc.sentinel in ready:
                 code = slot.reap()

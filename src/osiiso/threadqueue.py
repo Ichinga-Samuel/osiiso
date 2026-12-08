@@ -10,6 +10,7 @@ from inspect import isawaitable
 from typing import Any
 
 from .core import _is_async_callable, _Task, logger
+from .options import TaskOptions
 from .sync import _Cancelled, _Ctl, _SyncQueue
 
 _Job = tuple[Callable[..., Any], tuple[Any, ...], list[tuple[str, Any]], threading.Event]
@@ -176,14 +177,16 @@ class ThreadQueue(_SyncQueue):
             summary = q.run()
     """
 
-    def _validate_fn(self, fn: Any) -> None:
+    def _check_task(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> None:
         """Reject async work — thread tasks must be plain sync callables.
 
         Raises:
-            TypeError: If *fn* is an awaitable, a coroutine function, or an object with an ``async def __call__``.
+            TypeError: If *fn* is not callable, or is an awaitable, a coroutine
+                function, or an object with an ``async def __call__``.
         """
         if isawaitable(fn):
             raise TypeError("thread tasks must be callable, not awaitable — use AsyncQueue for async work")
+        super()._check_task(fn, args, opts)
         if _is_async_callable(fn):
             raise TypeError("thread tasks must be sync callables, not coroutine functions — use AsyncQueue for async work")
 

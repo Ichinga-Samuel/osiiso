@@ -31,7 +31,7 @@ python examples/feature_gallery.py
 - Lifecycle hooks: `on_start`, `on_complete`, `on_retry`
 - `detached` tasks with `metadata`: they run, but stay out of the summary
 - `RunSummary.display()`, `by_group()`, and `by_task_id()`
-- Running one queue several times; each summary covers only its own run
+- Running one queue several times; each summary covers the work finished since the previous run
 - `as_completed()` for results in completion order, with typed `TaskHandle`s
 
 ### Policies and backpressure

@@ -31,7 +31,7 @@ hide:
 `SharedQueue` is an `AsyncQueue` with a thread-safe submission plane — work still
 executes on its single event loop.
 
-All three queues share the same shape: **submit tasks → configure options → run → inspect results**.
+Every queue shares the same shape: **submit tasks → configure options → run → inspect results**.
 
 ```python
 import asyncio
@@ -65,7 +65,7 @@ print(osiiso.run(main()))
 - :material-timer-outline: **Timeouts** — Per-task and queue-level time limits
 - :material-speedometer-slow: **Rate limiting** — `rate=` / `burst=` cap task attempts per second on every backend
 - :material-clock-outline: **Scheduling** — `delay=` / `run_at=` tasks never occupy a worker while waiting
-- :material-shield-check: **Graceful shutdown** — `must_complete` tasks are protected during shutdown
+- :material-shield-check: **Graceful shutdown** — Outstanding work drains before workers stop; `must_complete` tasks also survive run timeouts and `fail_first` aborts
 - :material-group: **Batch workflows** — `submit()`, `map()`, and `group()` for flexible task submission
 - :material-content-save-check: **Resumable runs** — `Checkpoint` skips inputs a killed run already finished
 - :material-flash: **One-shot helpers** — `amap()`, `tmap()`, and `pmap()` return ordered values in one call

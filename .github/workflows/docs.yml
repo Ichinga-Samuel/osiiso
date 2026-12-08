@@ -6,6 +6,8 @@ on:
       - master
     paths:
       - "docs/**"
+      - "examples/**"
+      - "README.md"
       - "CHANGELOG.md"
       - "mkdocs.yml"
       - ".github/workflows/docs.yml"

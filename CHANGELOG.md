@@ -12,72 +12,114 @@ This project follows semantic versioning where practical:
 
 ## [Unreleased]
 
-### Fixed
+---
 
-- `AsyncQueue` no longer hangs `run()` when a task is cancelled before its runner takes its first step. This affected `fail_policy="fail_first"` with two or more workers (a failure aborted sibling tasks started in the same loop iteration) and `handle.cancel()` issued right after a worker dequeued the task.
-- A run timeout no longer hangs when a delayed `must_complete` task is still waiting on an auto-scaled queue with no live workers. Both engines refused to spawn workers while halted, so the released task was never picked up.
-- `ThreadQueue` now runs `initializer` in the thread that executes tasks, so thread-local state it sets up (connections, sessions, clients) is visible to them. Previously it ran on the worker thread while every task ran on a separate per-attempt thread, so that state never reached any task.
-- `ProcessQueue` no longer hands the next task to a subprocess that is being terminated. Cancelling a task during its retry delay used to kill the idle subprocess, and the next task on that worker could fail with `worker process died`.
-- Tasks created by `map()` from dict entries are named after the function instead of `"partial"`. Default checkpoint namespaces also look through `functools.partial`.
-- A checkpointed heterogeneous `group()` includes a partial's bound arguments in its default key, so two differently configured partials of one function no longer restore each other's results. A bound value that is not JSON-encodable (a session, a client, or a dict whose keys cannot be sorted, such as `{1: "a", "b": 2}`) is keyed by its type, so a new instance after a restart still resumes.
-- `TaskOptions` rejects a `priority` that is not a finite number (`TypeError` for non-numbers and `bool`, `ValueError` for NaN and infinity). A value such as `priority="high"` used to be accepted, leave the task half-admitted, and crash the worker on its next dequeue, so `run()` never returned.
-- A checkpointed list input and tuple input no longer share a key. `map()` passes a list as one argument but splats a tuple, so a list input could be "restored" with a tuple input's result. List keys now carry a `list:` prefix.
-- Checkpointing a lambda without `namespace=` raises `ValueError` instead of filing every lambda under the shared `<lambda>` namespace, where they would restore each other's results.
-- A bounded `AsyncQueue` admits a whole `map()` / `group()` or none of it. An overflowing batch raises `QueueFullError` before anything is submitted; previously the tasks that fitted were admitted and their handles lost. Checkpoint-restored inputs do not count against the bound.
-- `ThreadQueue` rejects objects whose `__call__` is `async def`; such a task used to "succeed" with an un-awaited coroutine as its value. `AsyncQueue` now awaits them directly instead of calling them on a thread first.
-- Generated group ids stay unique across `reset()` instead of restarting at `group-0`.
-- Cancelling many far-future scheduled tasks on a sync queue no longer keeps all their heap entries until they come due: the heap is rebuilt once withdrawn entries outnumber live ones.
-- `Checkpoint` closes its SQLite connection if configuring it fails.
-- `SharedQueue` refuses a submission to a closed queue on the calling thread, without a loop round-trip.
-- Fixed a race in `test_cancel_from_own_task_does_not_deadlock` that failed about one run in thirteen.
-- `group([(fn, *args), ...])` validates every entry before submitting any, so a malformed entry no longer leaves the earlier ones queued.
-- A `ProcessQueue` subprocess that exits before receiving its task (for example, a failed `initializer`) reports its real error instead of a broken-pipe error.
-- `TaskResult.duration` checks `started_at is None` instead of relying on truthiness.
-- Validate queue policies and per-run overrides up front, preventing invalid `mode`, `fail_policy`, or `on_timeout` values from hanging or crashing a run.
-- Record task-raised `BaseException` outcomes instead of letting a worker exit with the queue permanently non-idle.
-- Publish queue accounting before done callbacks. Callbacks now observe the completed result and can submit follow-up work to bounded queues without deadlocking or letting `run()` return early.
-- Make `ThreadQueue.cancel()` safe when called from the task's execution thread, and fail reentrant submissions to a full sync queue explicitly with `QueueFullError`.
-- Recreate loop-bound asyncio primitives during `AsyncQueue.reset()`, allowing a reset queue to be reused on another event loop.
-- Close or cancel bare awaitables removed before execution and reject positional arguments that would otherwise be silently ignored.
-- Detect a stopped `SharedQueue` loop while a foreign thread is waiting for admission, and return a concurrently completed submission instead of spuriously raising a polling timeout.
-- Close multiprocessing pipes if worker startup fails.
+## [1.2.0] — 2026-12-08
 
-### Performance
+A reliability release. A full audit of the queue engines found and fixed a number of hangs, lost results, and wrong restores, and tightened what the queues accept. No public name was removed or renamed, but several behaviours changed on purpose: read **Compatibility** before upgrading.
 
-- Cancelling queued tasks is O(1) per task on every queue. Both engines keep a registry of waiting tasks and skip withdrawn entries lazily instead of draining and rebuilding the ready queue on each cancel. `group.cancel()` over 5,000 queued tasks dropped from about 69 s (`ThreadQueue`) and 47 s (`AsyncQueue`) to under 0.1 s.
-- `ThreadQueue` reuses one execution thread per worker instead of starting a thread for every attempt. Tiny tasks cost about 36 µs instead of 132 µs on a single worker.
-- Awaited `TaskHandle`s are resolved directly when the task finishes on the waiter's own loop, avoiding a `call_soon_threadsafe` self-pipe write per task. Awaiting 20,000 handles individually is about 1.9× faster.
-- The sync engine wakes the thread blocked in `run()` only when the queue goes idle, or when a bounded queue frees a slot, instead of after every completion.
-- `resolve_opts` returns immediately when there are no overrides, the common case for `submit()` and bound tasks.
+### Added
+
+- `osiiso.__version__`.
+- `@q.task` works with or without parentheses.
+- An `AsyncQueue` can be driven by one event loop after another (two `asyncio.run()` calls on the same queue) without `reset()`. Work that is still pending, including delayed tasks, moves to the new loop.
+- Exceptions raised inside a `ProcessQueue` subprocess keep their traceback: it is attached as the exception's `__cause__`, so the subprocess's stack is printed above the parent's.
+- `ExecutionError` raised by `run(strict=True)`, `raise_for_errors()`, and `group.values()` chains the first failure's own exception as its `__cause__`, so the traceback shows what actually went wrong. `ExecutionError` can now be pickled.
+- `RunSummary.from_results()` no longer requires `run_start` or `timed_out`, so you can summarise results you already hold (such as `queue.results`). Without `run_start`, `duration` spans the results themselves.
+- `submit()`, `map()`, `group()`, and `@q.task()` are statically typed per queue: `AsyncQueue.submit()` returns `TaskHandle`, `ThreadQueue.group()` returns `SyncTaskGroup`, and so on. `start()`, `__enter__`, and `__aenter__` return `Self`. `Checkpoint` accepts any path-like object.
+- On Windows with Python 3.13, Ctrl+C now interrupts a thread blocked in `run()`, `join()`, `handle.wait()`, `group.wait()`, `iter_completed()`, or a `submit()` waiting for room. (Python 3.14 does this by itself.)
 
 ### Changed
 
-- `RunSummary.from_results()` no longer requires `run_start` or `timed_out`, so you can summarise a list of results you already hold (such as `queue.results`). Without `run_start`, `duration` is the span of the results, from the earliest `created_at` to the latest `finished_at`. `timed_out` defaults to `False`.
-- `submit()`, `map()`, `group()`, and `@q.task()` are statically typed per queue: `AsyncQueue.submit()` returns `TaskHandle`, `ThreadQueue.group()` returns `SyncTaskGroup`, and so on. `start()`, `__enter__`, and `__aenter__` return `Self`, and groups are typed by their handle type.
-- Internals consolidated. Configuration, validation, and shared bookkeeping live in one `_QueueBase`. `ThreadQueue` inherits its constructor. `SharedQueue` overrides two small hooks instead of re-declaring `map()` and `group()`. Handle construction and fan-out planning each have a single implementation.
-- CI checks formatting (`ruff format --check`) and tests on Linux, Windows, and macOS with Python 3.13 and 3.14. The package declares Python 3.14 support.
-- The codebase walkthrough (`docs/internals.md`) describes the new engine design, documents `SharedQueue`, and corrects the module graph and the export count.
-- `SharedQueue.map()` and `group()` now expose the full checkpoint signature in their inline typing information.
-- Checkpoint batch lookups de-duplicate keys before querying SQLite.
-- Constructor and lifecycle callback failures are contained consistently, including `BaseException` subclasses.
-- Registered the internals guide in the documentation navigation and refreshed stale development details.
-- Added mypy configuration, CI type checking, and an 85% coverage floor.
-- The test suite has a 120 s per-test timeout (`pytest-timeout`, a new dev dependency), so a deadlock regression fails the build instead of hanging CI (on Windows the plugin ends the run at the first timeout). 33 regression tests cover the review findings, and the burst-rate test now distinguishes a working burst from a missing one by seconds rather than milliseconds.
-- Documentation: `SharedQueue` warns against blocking its loop on a producer thread (the one deadlock its design cannot detect); `ProcessQueue` explains that its pool lives for one run; `AsyncQueue` explains that sync callables share the loop's default executor and that results accumulate across runs; `ThreadQueue` notes that an abandoned callable keeps its thread; `as_completed()` and the `TaskGroup` methods show how to bound them with `asyncio.timeout()`, since they take no `timeout` argument; free-threaded builds are documented as untested; and `docs/internals.md` corrects two wrong statements (checkpoint keys for tuples and lists, and the `CancelledError` classes).
-- Added `docs/review-guide.md`, a verifiable guide for reviewing the library line by line. It is kept in the repository and left off the published site.
-- Examples brought up to date. `examples/feature_gallery.py` is now a tour of the whole library: every queue including `SharedQueue`, `fail_first` and run-timeout policies, bounded queues and rate limits, `detached` and `metadata`, `run_at`, `iter_completed`, a ThreadQueue `initializer` whose thread-local state reaches tasks, a ProcessQueue timeout stopping a tight loop, the `amap`/`tmap`/`pmap` shortcuts, and resumable fan-out. The Hacker News showcase rate-limits the live API, reads every result off its group (its rankings used to be filtered out of `summary.values`, which is in completion order and mixes every task of the run), serves several runs from one queue without `reset()`, and uses typed hooks. `examples/run_example.py` now runs as `python -m examples.run_example`.
-- The example pages include their code straight from `examples/` (with `pymdownx.snippets` set to fail the build on a missing file), `tests/test_examples.py` runs both examples end to end, and mypy now type-checks `examples/` too.
+- **`run()` reports every task that finished since the previous `run()` returned**, not only those that happened to finish while it was executing. On a queue that is already started (`with ThreadQueue() as q:`), workers begin as soon as tasks are submitted, so fast tasks used to finish before `run()` was called and were left out of its summary: a `map()` of 20,000 small tasks reported as few as 1,000, and `run(strict=True)` passed although tasks had failed. `clear_results()` and `reset()` start the window afresh.
+- **`map()` and `group()` leave nothing behind when they fail.** What a batch submits is validated before anything is admitted, and if admission still fails part-way — the iterable raises, an entry is refused, the queue is shut down or halted meanwhile — the tasks already admitted are cancelled. Previously they kept running with their handles lost. `map()` still reads its iterable as it submits, so a bounded queue's back-pressure limits how much of the input is in memory; on a started queue the first tasks may therefore have finished before the failure, and they stay finished.
+- **A `ProcessQueue` per-task `timeout` starts when the task starts executing.** Interpreter start-up, imports, and the `initializer` are no longer charged to it. Before, a timeout shorter than the subprocess's start-up time failed every task: each timeout killed the subprocess, so the next task paid the start-up again.
+- **`AsyncQueue` tasks run in a copy of the submitter's `contextvars` context**, as a task created with `asyncio.create_task()` does. They used to inherit the context of whichever call happened to start the worker, so one request's context variables could leak into another's tasks. `SharedQueue` carries the producer thread's context across.
+- **Blocking lifecycle calls from inside the queue raise `RuntimeError` instead of deadlocking.** `run()`, `join()`, `shutdown()` (without `force`), and `reset()` called from one of the queue's own tasks, hooks, or done-callbacks would wait for themselves forever. Use `cancel()` or `shutdown(force=True)` to stop a queue from inside; `await q.shutdown(force=True)` inside an `AsyncQueue` task now completes the shutdown.
+- **Submissions are validated when they are made.** A non-callable task raises `TypeError` from `submit()` (it used to fail later inside a worker; `submit(None)` stopped a worker and hung the run). `opts=` must be a `TaskOptions`. Hooks (`on_start`, `on_complete`, `on_retry`) and done-callbacks must be plain functions: a coroutine function was called, never awaited, and silently did nothing. `group(fn)` without the inputs to map over raises a clear `TypeError`.
+- **`AsyncQueue.submit()` from another thread raises `RuntimeError`** while the queue's loop is running, and points to `SharedQueue`. It was never thread-safe; it corrupted the queue silently or left the task waiting until the loop next woke up.
+- `as_completed()` and `group.as_completed()` yield strictly in completion order (handles that finished between two wake-ups used to come out in arbitrary order) and cost one callback per handle. Handles that are already finished come out first, oldest completion first; `iter_completed()` does the same.
+- `TaskOptions` and the queue constructors reject values that used to break a worker later: non-finite `timeout`, `delay`, `run_at`, `retry_delay`, `backoff`, and `rate`; a non-integer `retries`, `workers`, `size`, or `burst`; and a `priority` that is not a finite number.
+- `AsyncQueue` calls `on_complete` before it signals that the queue is idle, as the thread and process queues do, so work the hook submits is part of the run.
+- `ThreadQueue` runs `initializer` in the thread that executes tasks, so thread-local state it sets up (connections, sessions, clients) is visible to them. It runs again when an abandoned (timed-out or cancelled) attempt forces a fresh execution thread.
+- `Checkpoint`:
+  - Results recorded under a default namespace (the function's bare name) are tied to the callable that produced them: its code and its configuration. A different function with the same name — in another module or class — now runs its inputs instead of being handed the other's results. So do callables that share their code but are configured differently: bound methods of two objects (`prod.fetch` and `staging.fetch`), two instances of one callable class, two functions one factory makes (configured through a closure or default arguments, or picked from same-named definitions), two partials of one function, a classmethod called on two subclasses. The configuration is the object's attributes (or its `__getstate__()`, when your own class defines one), a closure's captured values and a decorated function's wrapped one, the default arguments of a function made inside another or of a lambda, or a partial's bound arguments; functions and methods found among them count with their own configuration, and a lambda, a function made by `exec` or a template engine, or one of several functions sharing a name counts by its code too. Your own classes (also when installed as a package) count by their attributes, less `functools.cached_property` values, and a logger by its name; types count with their module; a library object (such as a session or a client) counts by its attributes only when they are plain data, and resources (threads, locks, sockets, files, event loops, executors, weak references, random number generators), like a cookie jar, by type only. Each object, function, and dict, list, or set a callable holds is read when a checkpoint first meets it, so a restarted process that builds the same objects still resumes, a retry in the same process resumes even after their state changed as tasks ran, a later stage resumes after the stages before it were restored, and objects that refer to each other read the same in any order. A warning, given once per namespace and callable, names any callable whose results were passed over. Pass `namespace=` to share a namespace on purpose; that also keeps results across a rename or a move, and its results are not taken by a callable whose namespace was only defaulted to the same name. A subclass that overrides `lookup()` or `record()` keeps the 1.1 behaviour.
+  - The store keeps one result per input and per callable that recorded it, so differently configured callables taking turns on the same inputs no longer replace each other's results. A store written by 1.1 is upgraded in place the first time 1.2 opens it, in one transaction that is safe when several processes open it together; its results keep resuming. A view on the old table does not stop the upgrade; a read-only store is used as it is, and an upgrade that fails for another reason is logged. `count()` counts one completion per input and per configuration, `lookup()` prefers a result recorded by hand, then the latest, and a result recorded by hand with `record()` wins over one a callable recorded earlier.
+  - `key=` must not return `None` (every such input shared the key `"None"` and was restored with one value).
+  - Checkpointing a lambda in `map()` needs `namespace=`; a lambda or a bare awaitable inside `group([...])` needs `key=`. Two different calls in one `group([...])` that would share a key (two bound methods of different objects, say) are refused instead of restoring each other's results.
+  - A partial's bound arguments are part of its key: JSON values as they are, other values (a `Decimal`, a `Path`, a `date`, a dataclass of settings) by a `repr` made the same in every process — sets and dicts sorted, containers element by element, long ones by a digest — and objects whose `repr` is a memory address (a session, a client) by their type name.
+  - A list input and a tuple input no longer share a key (`map()` passes a list as one argument but splats a tuple).
+  - A store opened with `store_values=True` runs inputs again when they were recorded without a value, instead of restoring `None`.
+  - New stores use an ordinary SQLite table instead of `WITHOUT ROWID`, which keeps lookups and counts fast when the stored values are large (a miss among 50,000 two-kilobyte values dropped from about 1.9 s to 0.03 s). A 1.1 file is rebuilt this way when it is upgraded (see above); one that cannot be upgraded is used as it is.
+  - A store that cannot be written (closed before the queue finished, read-only, locked) is reported once with the reason and then by count, instead of one traceback per task. Opening a brand-new file from several processes at once retries instead of failing with `database is locked`.
+- A bounded `AsyncQueue` admits a whole `map()` / `group()` or none of it; inputs restored from a checkpoint do not count against the bound.
+- Tasks created by `map()` from dict entries are named after the function instead of `"partial"`.
+- Generated group ids stay unique across `reset()`.
+- Packaging: the build requires `setuptools>=77.0.3` (earlier versions reject the licence metadata this project uses); the `uvloop` extra requires `uvloop>=0.21` and is skipped on Windows, where uvloop does not exist; the source distribution includes `examples/` and `CHANGELOG.md`, so its tests can run.
+- CI checks formatting and types, tests on Linux, Windows, and macOS with Python 3.13 and 3.14, measures coverage inside `ProcessQueue` subprocesses, and verifies the built wheel. The release workflow publishes only from a `v*` tag that matches the project version.
+- The test suite has a 120 s per-test timeout, so a deadlock fails the build instead of hanging it.
+- Examples: `examples/feature_gallery.py` tours the whole library, the Hacker News showcase resumes from a checkpoint, both run in the test suite, and the example pages include their code straight from `examples/`.
+- Documentation: every page was checked against the source and corrected. New: an "Upgrading to 1.2" section in the installation guide, a troubleshooting section in "Choosing a Queue", and the complete public API in the README.
+- Tests: the dev extra requires pytest 9.2, pytest-asyncio 1.5, and pytest-timeout 2.4. The suite runs in pytest's strict mode (unknown options and markers, duplicate parametrization ids, and passing xfails are errors) and with every warning raised as an error, so a leaked resource or a coroutine never awaited fails it. The workaround for the event loop that older pytest-asyncio releases left open is gone. Ruff's formatter leaves the Markdown samples as written.
+
+### Fixed
+
+- `asyncio.run()` no longer hangs on exit when an `AsyncQueue` with a task in flight was never shut down. A worker swallowed its own cancellation whenever the task it supervised was cancelled at the same moment.
+- A task submitted while `run()` was stopping its workers no longer brings up workers the queue loses track of. On both engines those workers later took the stop signals meant for others, and the next `run()` or `shutdown()` hung.
+- `shutdown(force=True)` called from a hook or done-callback on a worker thread no longer leaves that thread (and, for `ProcessQueue`, its subprocess) alive forever. Two hooks that stop their queue at the same moment no longer wait for each other, and `reset()` or a second `shutdown()` right afterwards waits for the worker that is still unwinding instead of failing with "cannot reset while workers are running".
+- `start()`, `join()`, and `run()` on a sync queue wait for a stop that is in flight on another thread. A task submitted just as a finite `run()` was stopping its workers used to be left without a worker, and `join()` never returned.
+- An `AsyncQueue` whose event loop was closed by hand with tasks still pending can be run again, shut down, cancelled, or reset; these used to fail with "Event loop is closed". A `run()` that was suspended on such a loop no longer makes every later `run()` fail with "run() is already in progress".
+- `shutdown()` and `join()` awaited on a different event loop than the one an `AsyncQueue` is still running on raise a `RuntimeError` that says so, instead of failing with an unrelated asyncio error.
+- `reset()` raises `RuntimeError` while a `shutdown()` is still in progress on another task or thread. It used to reopen the queue under the shutdown, and a task submitted in that gap was left pending forever once the shutdown closed the queue.
+- `SharedQueue` and `AsyncQueue.cancel()` recognise the loop's thread by asking the loop, so a submission from the loop's thread no longer deadlocks when the same loop object is later run from another thread.
+- A second `asyncio.run()` on an `AsyncQueue` no longer crashes its workers with "is bound to a different event loop" and hangs.
+- `AsyncQueue`: a done-callback or `on_complete` hook that cancels another task no longer raises `KeyError` out of a run timeout, a `fail_first` abort, a forced shutdown, or `reset()` (which left `run()` hung or the queue half shut down).
+- `AsyncQueue.run()` and `join()` wait for work submitted by an `on_complete` hook, or by a coroutine that was awaiting the last handle. They used to return, and a delayed follow-up was then left pending with no worker to run it; a run timeout did not cover such work either.
+- An exception whose `__str__` raises no longer kills the worker and leaves its task without a result (both engines). Workers now survive any error that escapes a task's own handling.
+- `ProcessQueue`: a task exception that could not be rebuilt in the parent process (a custom `__init__` signature is enough; `ExecutionError` was one) is delivered as a `RuntimeError` naming the original, instead of "worker process died" after a two-second stall and the loss of a healthy subprocess.
+- `ProcessQueue`: an interrupt that arrives after its attempt has finished can no longer kill the next task on that subprocess. Cancelling a task during its retry delay no longer hands the next task to a subprocess that is being terminated.
+- `ProcessQueue`: a subprocess that exits before receiving its task (a failed `initializer`, say) reports its real error instead of a broken pipe. Pipes are closed if worker start-up fails.
+- `AsyncQueue.cancel()` keeps a reference to the shutdown task it starts, so it cannot be garbage-collected half-way.
+- A worker thread that the interpreter refuses to start is no longer counted as running.
+- `AsyncQueue` no longer hangs `run()` when a task is cancelled before its runner takes its first step (`fail_first` with several workers, or `handle.cancel()` right after dequeue).
+- A run timeout no longer hangs when a delayed `must_complete` task is still waiting on an auto-scaled queue with no live workers.
+- `TaskOptions` rejects a `priority` that is not a finite number; `priority="high"` used to leave the task half-admitted and crash the worker.
+- `ThreadQueue` rejects objects whose `__call__` is `async def`; `AsyncQueue` awaits them directly instead of calling them on a thread first.
+- Cancelling many far-future scheduled tasks on a sync queue no longer keeps their heap entries until they come due.
+- `group([(fn, *args), ...])` validates every entry before submitting any.
+- Invalid `mode`, `fail_policy`, or `on_timeout` values and per-run overrides are rejected up front instead of hanging or crashing a run.
+- Task-raised `BaseException`s are recorded as failures instead of ending the worker with the queue permanently non-idle.
+- Queue accounting is published before done-callbacks run, so a callback sees the completed result and can submit follow-up work to a bounded queue.
+- `ThreadQueue.cancel()` is safe from the task's own execution thread, and a reentrant submission to a full sync queue raises `QueueFullError` instead of deadlocking.
+- `AsyncQueue.reset()` recreates its loop-bound primitives.
+- Bare awaitables removed before execution are closed or cancelled; positional arguments passed with one are rejected.
+- `SharedQueue` refuses a submission to a closed queue on the calling thread, detects a stopped loop while a foreign thread waits for admission, and returns a concurrently completed submission instead of raising a polling timeout.
+- `Checkpoint` closes its SQLite connection if configuring it fails.
+- `TaskResult.duration` checks `started_at is None` instead of relying on truthiness.
+
+### Performance
+
+- `as_completed()` is linear: 10,000 handles finishing one at a time took about 80 s and now take about 0.6 s.
+- Cancelling queued tasks is O(1) per task on every queue: `group.cancel()` over 5,000 queued tasks dropped from tens of seconds to under 0.1 s.
+- `ThreadQueue` reuses one execution thread per worker instead of starting a thread for every attempt.
+- Awaited `TaskHandle`s are resolved directly when the task finishes on the waiter's own loop, and a task without a timeout is awaited without a timeout scope.
+- The sync engine wakes the thread blocked in `run()` only when the queue goes idle or a bounded queue frees a slot. A sync handle builds its condition variable only if something waits on it.
+- Task ids are generated without building a `UUID` object, and `map()` validates a repeated callable once.
+- `Checkpoint` batch lookups de-duplicate keys, and large stored values no longer slow lookups down (see **Changed**).
 
 ### Compatibility
 
-- No public API was removed or renamed.
-- `ThreadQueue`'s `initializer` now runs in each task-executing thread rather than in the coordinating worker thread, and runs again when an abandoned (timed-out or cancelled) attempt forces a fresh execution thread. It still runs once per worker at startup, and a failure still aborts the queue.
-- Checkpoints written by 1.1.x under a `partial`-derived default (namespace `"partial"`, or a heterogeneous group key built from a partial) no longer match, so those inputs run once more. Checkpoints for plain functions are unaffected.
-- Tasks created from dict entries by `map()` report the function's name instead of `"partial"`.
-- `priority` must now be a finite `int` or `float`. Anything else raises when the options are built.
-- Checkpointed **list** inputs recorded by 1.1.x no longer match (their keys gained a `list:` prefix), so they run once more. Tuple, scalar, and dict inputs are unaffected.
-- Checkpointing a lambda requires `namespace=`.
-- A bounded `AsyncQueue` refuses an overflowing `map()` / `group()` whole, instead of admitting part of it.
+- No public name was removed or renamed.
+- `run()` summaries now include tasks that finished before `run()` was called (see **Changed**). Code that counted on an empty summary after cancelling or awaiting everything beforehand will see those results.
+- A `map()` or `group()` that fails part-way now cancels the tasks it had already admitted; they show up as cancelled in `queue.results` and the next run summary.
+- Calling `run()`, `join()`, `shutdown()`, or `reset()` from inside a queue's own task, hook, or callback raises `RuntimeError`. Such calls could only deadlock before.
+- A non-callable task, a non-`TaskOptions` `opts=`, a coroutine-function hook or done-callback, a non-finite duration, and a non-integer `retries` / `workers` / `size` / `burst` now raise when given.
+- `AsyncQueue.submit()` from a thread other than the loop's raises `RuntimeError` while the loop is running; this includes a sync task (which runs on a worker thread) submitting to its own `AsyncQueue`. Use `SharedQueue` for cross-thread submission.
+- `AsyncQueue` tasks see the context variables of the code that submitted them.
+- A `ProcessQueue` per-task `timeout` no longer bounds subprocess start-up or the `initializer`; use `run(timeout=...)` to bound a whole run.
+- `ThreadQueue`'s `initializer` runs in each task-executing thread, and again after an abandoned attempt.
+- Checkpoints: inputs recorded by 1.1.x under a `partial`-derived default (namespace `"partial"`, or a heterogeneous group key built from a partial) and checkpointed **list** inputs no longer match, so they run once more; `key=` returning `None`, a lambda without `namespace=` / `key=`, and a bare awaitable without `key=` now raise. Checkpoints of plain functions over tuple, scalar, and dict inputs are unaffected. From 1.2 on, a function that relies on the default namespace and is then moved to another module runs its inputs once more; give it a `namespace=` to pin it. Under a default namespace, a bound method, callable object, closure, or partial whose configuration includes something that changes from run to run (a timestamp, a token, a random id) is not restored after a restart; a warning says so, and `namespace=` (or leaving the attribute out of `__getstate__()`) restores the 1.1 behaviour. A store opened by 1.2 is upgraded to one row per input and per callable; 1.1 can still read it afterwards, but where several configurations recorded an input it may restore any of their results.
+- Building from source needs `setuptools>=77.0.3`.
 
 ---
 

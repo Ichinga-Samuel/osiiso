@@ -13,7 +13,7 @@ execution metadata:
 ```python
 result = handle.result()
 
-result.task_id       # UUID hex identifier
+result.task_id       # Unique hex identifier
 result.name          # Human-readable name
 result.status        # "succeeded", "failed", or "cancelled"
 result.value         # Return value (succeeded only)
@@ -23,25 +23,31 @@ result.priority      # Priority level
 result.must_complete # Whether protected from cancellation
 result.group_id      # Group identifier, or None
 result.detached      # Whether excluded from run() aggregation
+result.scheduled_for # perf_counter target start time, or None
 result.created_at    # perf_counter submission timestamp
 result.started_at    # perf_counter first execution timestamp
 result.finished_at   # perf_counter completion timestamp
 result.duration      # Wall-clock seconds from start to finish
 result.message       # Short description of the outcome
+result.metadata      # User data from TaskOptions.metadata
 ```
 
 ---
 
 ## RunSummary
 
-`RunSummary` aggregates all task results from a single `run()` call:
+`RunSummary` aggregates the results of every task that finished since the
+previous `run()` returned (or since the queue was created, reset, or had its
+results cleared). Tasks that finish before `run()` is called on a queue that is
+already started (inside `with ThreadQueue() as q:`, say) are therefore
+included, and `strict=True` sees their failures. `detached` tasks are left out.
 
 ### Counters
 
 ```python
 summary = await q.run()
 
-summary.total_submitted  # Total tasks in this run
+summary.total_submitted  # Total tasks covered by this summary
 summary.succeeded        # Count of succeeded tasks
 summary.failed           # Count of failed tasks
 summary.cancelled        # Count of cancelled tasks

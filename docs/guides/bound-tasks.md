@@ -2,6 +2,8 @@
 
 The `@q.task()` decorator binds a callable to a queue with preset options.
 Calling the decorated function submits a task instead of executing it directly.
+When there are no options to preset, the parentheses are optional: a bare
+`@q.task` works too.
 
 ---
 
@@ -73,15 +75,15 @@ fetch.map(urls, timeout=30)
 Under the hood, `@q.task()` wraps the function in a `BoundTask` object:
 
 1. The decorator resolves options from `opts=` and keyword arguments
-2. Each call to the bound task calls `queue._enqueue()` with the resolved options
+2. Each call to the bound task submits the function with the resolved options, as `q.submit()` would
 3. The bound task's `map()` and `group()` delegate to the queue's methods
 
 ```mermaid
 graph LR
     D["@q.task(retries=2)"] --> BT["BoundTask"]
-    BT -->|"fetch(url)"| S["q._enqueue(fn, args, opts)"]
+    BT -->|"fetch(url)"| S["q.submit(fn, url, opts=opts)"]
     BT -->|"fetch.map(urls)"| M["q.map(fn, urls, opts=opts)"]
-    BT -->|"fetch.group(urls)"| G["q.group(tasks, opts=opts)"]
+    BT -->|"fetch.group(urls)"| G["q.group(fn, urls, opts=opts)"]
 
     style D fill:#6366f1,color:#fff,stroke:none
     style BT fill:#8b5cf6,color:#fff,stroke:none

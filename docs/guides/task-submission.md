@@ -27,6 +27,9 @@ extracted as task configuration — they are _not_ passed to the function.
     q.submit(partial(fetch_user, include_email=True), "ada", retries=3)
     ```
 
+Mistakes surface at the call, not later in a worker: submitting something that
+is not callable raises `TypeError`, and so does an unknown option name.
+
 ---
 
 ## `map()` — One Callable, Many Inputs
@@ -65,6 +68,13 @@ q.map(request, [{"method": "GET", "url": "https://example.com"}])
     ```python
     q.map(process_record, [(record,) for record in records])
     ```
+
+`map()` and `group()` check what they submit before admitting it, and if
+admission still fails part-way (the iterable raises, an entry is refused, or
+the queue was shut down meanwhile), the tasks already admitted are cancelled.
+`map()` reads its iterable as it submits, so on a started queue (inside
+`with ThreadQueue() as q:`) its first tasks may already have finished by then:
+they stay finished, and the next `run()` summary reports them.
 
 ---
 
@@ -157,6 +167,9 @@ Inline overrides take precedence over `opts`:
 ```python
 q.submit(fetch, url, opts=retry_opts, priority=0)  # priority=0 wins
 ```
+
+`opts=` must be a `TaskOptions` instance; anything else (a dict, for example)
+raises `TypeError`.
 
 ---
 

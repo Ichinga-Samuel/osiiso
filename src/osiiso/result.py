@@ -40,7 +40,7 @@ class TaskResult:
     value: Any = None
     exception: BaseException | None = None
     attempts: int = 0
-    priority: int = 0
+    priority: float = 0
     must_complete: bool = False
     group_id: str | None = None
     detached: bool = False
@@ -122,11 +122,16 @@ class RunSummary:
             include_cancelled: Also raise when tasks were cancelled.
 
         Raises:
-            ~osiiso.ExecutionError: Carrying the offending results.
+            ~osiiso.ExecutionError: Carrying the offending results.  The first
+                failure's own exception is chained as its ``__cause__``, so the
+                traceback shows what actually went wrong.
         """
         bad = self.errors + (self.cancellations() if include_cancelled else ())
         if bad:
-            raise ExecutionError(bad)
+            first = next((r.exception for r in bad if r.exception is not None), None)
+            if first is None:
+                raise ExecutionError(bad)
+            raise ExecutionError(bad) from first
 
     def display(self) -> None:
         """Print a clean, human-readable summary to stdout."""

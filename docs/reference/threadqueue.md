@@ -54,7 +54,8 @@ functions, and objects whose `__call__` is `async def`.
 
 !!! note "Sync callables only"
     `ThreadQueue` raises `TypeError` if you submit an awaitable or coroutine
-    function. Use [`AsyncQueue`](asyncqueue.md) for async work.
+    function, or anything that is not callable. Use
+    [`AsyncQueue`](asyncqueue.md) for async work.
 
 ---
 
@@ -73,9 +74,13 @@ and the same [`Checkpoint`](checkpoint.md) support via `checkpoint=`.
 
 Submit a batch and return a [`SyncTaskGroup`](groups.md#synctaskgroup).
 
+`map()` and `group()` cancel what they admitted when admission fails part-way,
+as on [`AsyncQueue`](asyncqueue.md#task-submission).
+
 ### `task(opts=None, **overrides) -> Callable`
 
-Decorator that binds a sync function to this queue.
+Decorator that binds a sync function to this queue, with or without
+parentheses (`@q.task(retries=3)` or `@q.task`).
 
 ---
 
@@ -85,29 +90,51 @@ Decorator that binds a sync function to this queue.
 
 Start worker threads. Called automatically by `run()` and `__enter__`.
 
+**Raises:** [`ClosedError`](exceptions.md#closederror) if shutdown has completed.
+
 ### `run(timeout=None, *, strict=False, fail_policy=None) -> RunSummary`
 
-Execute all pending tasks and return a [`RunSummary`](runsummary.md). **Blocks
-the calling thread.**
+Execute all pending tasks and return a [`RunSummary`](runsummary.md) of every
+task that finished since the previous `run()` returned, including tasks that
+finished before this call on a queue that was already started. **Blocks the
+calling thread.**
 
 **Raises:** `ValueError` for a non-positive `timeout` or unknown `fail_policy`;
-`RuntimeError` if `run()` is already in progress.
+`RuntimeError` if `run()` is already in progress, or if it is called from one
+of the queue's own tasks, hooks, or done-callbacks;
+[`ExecutionError`](exceptions.md#executionerror) if `strict` and any task
+failed.
+
+### `join() -> None`
+
+Block until all outstanding tasks complete. Starts the queue if needed.
 
 ### `shutdown(*, force=False) -> None`
 
-Stop the queue and join all threads.
+Stop the queue and join all threads. By default all outstanding work finishes
+first; `force=True` cancels everything immediately.
 
 ### `reset() -> None`
 
-Clear results and state for reuse.
+Restore a finished or shut-down queue for reuse: cancels anything still pending
+and clears accumulated results. Raises `RuntimeError` during `run()` or
+`shutdown()`, or while workers are alive (call `shutdown()` first).
 
 ### `clear_results() -> None`
 
 Discard accumulated results.
 
-### `cancel() -> None`
+### `cancel() -> threading.Thread | None`
 
-Request immediate cancellation. Thread-safe.
+Force-shutdown the queue. Thread-safe, and safe to call from inside a task: it
+then returns the background thread performing the shutdown, and `None`
+otherwise.
+
+!!! note "Calling lifecycle methods from inside the queue"
+    `run()`, `join()`, `shutdown()` without `force`, and `reset()` raise
+    `RuntimeError` when called from one of the queue's own tasks, hooks, or
+    done-callbacks, because they would wait for their own caller. Use
+    `cancel()` or `shutdown(force=True)` there.
 
 ---
 

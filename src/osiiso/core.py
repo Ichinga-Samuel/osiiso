@@ -6,24 +6,27 @@ submission, option resolution, and fan-out behave identically everywhere.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
+import numbers
 import os
+import re
 import threading
 import time
-import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from inspect import isawaitable, iscoroutinefunction
+from inspect import isawaitable, iscoroutine, iscoroutinefunction
 from logging import getLogger
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
+from ._fingerprint import configuration
 from .checkpoint import Checkpoint, Hit, canonical_key
 from .exceptions import ClosedError, QueueFullError
 from .group import _GroupBase
 from .handle import _BaseHandle
-from .options import TaskOptions, resolve_opts
+from .options import TaskOptions, _require_number, resolve_opts
 from .result import TaskResult, make_result
 
 logger = getLogger("osiiso")
@@ -83,6 +86,24 @@ def _schedule_target(opts: TaskOptions) -> float | None:
     return None
 
 
+def _describe(exc: BaseException) -> str:
+    """``str(exc)`` for a result message, surviving an exception whose own ``__str__`` raises."""
+    try:
+        return str(exc)
+    except BaseException:
+        return f"<unprintable {type(exc).__name__}>"
+
+
+def _require_sync_callback(name: str, cb: Any) -> None:
+    """Reject a coroutine function passed where a plain callback is called and not awaited.
+
+    Raises:
+        TypeError: If *cb* is a coroutine function (it would return a coroutine that nothing awaits).
+    """
+    if cb is not None and _is_async_callable(cb):
+        raise TypeError(f"{name} must be a plain function, not a coroutine function: it is called, not awaited")
+
+
 def _emit(cb: Callable[..., Any] | None, *args: Any) -> None:
     """Invoke a user callback, logging (never propagating) exceptions.
 
@@ -112,6 +133,8 @@ class _Task:
     args: tuple[Any, ...] = field(compare=False, default=())
     opts: TaskOptions = field(compare=False, default=TaskOptions())
     handle: Any = field(compare=False, default=None)
+    #: The submitter's ``contextvars`` context (asyncio engine only).
+    ctx: Any = field(compare=False, default=None)
 
 
 def _stop_task(seq: int) -> _Task:
@@ -165,9 +188,10 @@ def _check_run_args(timeout: float | None, fail_policy: FailPolicy | None) -> No
     """Validate per-run overrides before mutating queue state.
 
     Raises:
-        ValueError: If *timeout* is not positive or *fail_policy* is unknown.
+        TypeError: If *timeout* is not a number.
+        ValueError: If *timeout* is not positive and finite, or *fail_policy* is unknown.
     """
-    if timeout is not None and timeout <= 0:
+    if timeout is not None and _require_number("timeout", timeout) <= 0:
         raise ValueError("timeout must be > 0")
     if fail_policy is not None and fail_policy not in ("continue", "fail_first"):
         raise ValueError("fail_policy must be 'continue' or 'fail_first'")
@@ -201,20 +225,71 @@ def _group_entry(entry: Any) -> tuple[Any, tuple[Any, ...]]:
     return entry[0], entry[1:]
 
 
+# The tail of a default repr: "<module.Session object at 0x000001C2A3B4C5D0>", "<function f at 0x7f3a2b1c4d50>".
+_ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]{6,}>")
+
+
+def _stable_repr(value: Any, depth: int = 0) -> str:
+    """``repr(value)``, made the same in every process that builds an equal value.
+
+    Sets are sorted (their order follows string hashing, which is randomised
+    per process) and so are dicts (equal dicts compare equal whatever their
+    order); containers and dataclasses are rendered element by element, a
+    compiled regex by its full pattern (its repr truncates long ones), and an
+    object whose repr is a memory address by its type name alone.  Nested
+    containers carry their type, so ``[1]`` and ``(1,)`` stay apart.
+    """
+    kind = type(value).__qualname__
+    if depth > 8:
+        return f"<{kind}>"
+    if isinstance(value, set | frozenset):
+        body = "{" + ", ".join(sorted(_stable_repr(v, depth + 1) for v in value)) + "}"
+    elif isinstance(value, dict):
+        body = "{" + ", ".join(sorted(f"{_stable_repr(k, depth + 1)}: {_stable_repr(v, depth + 1)}" for k, v in value.items())) + "}"
+    elif isinstance(value, list | tuple):
+        body = "[" + ", ".join(_stable_repr(v, depth + 1) for v in value) + "]"
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        body = "(" + ", ".join(f"{f.name}={_stable_repr(getattr(value, f.name), depth + 1)}" for f in dataclasses.fields(value)) + ")"
+    elif isinstance(value, re.Pattern):
+        body = f"({value.pattern!r}, {value.flags})"
+    else:
+        text = repr(value)
+        # A resource rather than an input: two runs never share one, so only its type can match across them.
+        if _ADDRESS.search(text) and not isinstance(value, str | bytes | bytearray):
+            return f"<{kind}>"
+        return text
+    return body if depth == 0 else f"{kind}{body}"
+
+
 def _bound_value(value: Any) -> Any:
     """A value a :func:`functools.partial` binds, as it appears in a checkpoint key.
 
     JSON-encodable values (configuration such as ``factor=2``) are kept, so they
-    tell one partial from another.  Anything else (a session, a client) is a
-    resource rather than an input, so it is represented by its type name, which
-    stays stable across runs while the object itself does not.  The test encodes
-    with ``sort_keys=True`` as :func:`~osiiso.checkpoint.canonical_key` does, so a
-    dict whose keys cannot be sorted (``{1: "a", "b": 2}``) falls back too.
+    tell one partial from another.  Other values are told apart by a repr made
+    stable across processes (see :func:`_stable_repr`) — a ``Decimal``, a
+    ``Path``, a ``date``, a dataclass of settings — or by a digest of it when
+    it is long.  An object whose repr is a memory address (a session, a
+    client) is a resource rather than an input, so it is represented by its
+    type name, which stays the same across runs while the object itself does
+    not.  The test encodes with ``sort_keys=True`` as
+    :func:`~osiiso.checkpoint.canonical_key` does, so a dict whose keys cannot
+    be sorted (``{1: "a", "b": 2}``) is handled here too.
     """
     try:
         json.dumps(value, sort_keys=True)
     except (TypeError, ValueError):
-        return f"<{type(value).__qualname__}>"
+        kind = type(value).__qualname__
+        try:
+            text = _stable_repr(value)
+        except Exception:
+            return f"<{kind}>"
+        if text == f"<{kind}>":
+            return text
+        if len(text) > 200:
+            import hashlib  # Needed only for this rare case; keeps it off the import path.
+
+            text = "blake2b:" + hashlib.blake2b(text.encode("utf-8", "backslashreplace"), digest_size=16).hexdigest()
+        return f"<{kind}:{text}>"
     return value
 
 
@@ -224,11 +299,50 @@ def _call_keyable(fn: Any, args: tuple[Any, ...]) -> list[Any]:
     The callable is represented by its name, plus any arguments a
     :func:`functools.partial` binds (see :func:`_bound_value`), so two partials
     of one function configured differently never share a key.
+
+    Raises:
+        ValueError: For a lambda or a bare awaitable, which carry nothing that
+            tells one from the next; such entries need an explicit ``key=``.
     """
+    name = _callable_name(fn)
+    if isawaitable(fn) or name.startswith("<"):
+        kind = "a bare awaitable" if isawaitable(fn) else f"a {name}"
+        raise ValueError(f"cannot derive a checkpoint key for {kind} in group([...]): pass key=<callable> to tell the entries apart")
     if not isinstance(fn, partial):
-        return [_callable_name(fn), list(args)]
+        return [name, list(args)]
     keywords = {k: _bound_value(v) for k, v in fn.keywords.items()}
-    return [_callable_name(fn), [_bound_value(v) for v in fn.args], keywords, list(args)]
+    return [name, [_bound_value(v) for v in fn.args], keywords, list(args)]
+
+
+def _same_call(a: tuple[Any, tuple[Any, ...]], b: tuple[Any, tuple[Any, ...]]) -> bool:
+    """``True`` if two ``(callable, args)`` entries make the same call, so sharing a checkpoint key is right."""
+    (fa, aa), (fb, ab) = a, b
+    try:
+        if isinstance(fa, partial) and isinstance(fb, partial):
+            return bool(fa.func == fb.func and fa.args == fb.args and fa.keywords == fb.keywords and aa == ab)
+        return bool(fa == fb and aa == ab)
+    except Exception:
+        return False
+
+
+def _origin(fn: Any) -> str:
+    """Which callable produced a result: ``module.qualname``, and how it is configured.
+
+    A checkpoint stores it beside each completion recorded under a *default*
+    namespace.  The ``module.qualname`` part (looking through partials) tells
+    apart two functions that merely share a name; a ``#digest`` of the
+    callable's configuration (see :mod:`osiiso._fingerprint`) tells apart
+    callables that share their code but are configured differently: bound
+    methods of different objects, instances of one callable class, closures
+    from one factory, partials of one function.
+    """
+    code = fn
+    while isinstance(code, partial):
+        code = code.func
+    owner = code if hasattr(code, "__qualname__") else type(code)
+    name = f"{getattr(owner, '__module__', None) or '?'}.{owner.__qualname__}"
+    config = configuration(fn)
+    return name if config is None else f"{name}#{config}"
 
 
 def _default_namespace(fn: Any) -> str:
@@ -270,9 +384,15 @@ def _task_key(entry: Any, key_fn: Callable[[Any], Any] | None, keyable: Any = No
 
     Returns:
         The key to look up and record this input under.
+
+    Raises:
+        TypeError: If *key_fn* returns ``None`` — every such input would share one key.
     """
     if key_fn is not None:
-        return str(key_fn(entry))
+        key = key_fn(entry)
+        if key is None:
+            raise TypeError("key= returned None for an input: every such input would share one checkpoint key")
+        return str(key)
     if keyable is not None:
         return canonical_key(keyable)
     key = canonical_key(entry)
@@ -284,9 +404,10 @@ def _task_key(entry: Any, key_fn: Callable[[Any], Any] | None, keyable: Any = No
 class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
     """Submission API shared by all queues.
 
-    Concrete queues provide ``_enqueue(fn, args, opts) -> handle``,
+    Concrete queues provide ``_push(fn, args, opts) -> handle``,
     ``_cancel_task(task_id) -> bool``, the ``_counter`` and ``_group_ids``
-    counters, and the ``_handle_cls`` / ``_group_cls`` class attributes.
+    counters, and the ``_handle_cls`` / ``_group_cls`` class attributes; they
+    may extend ``_check_task`` to refuse work they cannot run.
     """
 
     _group_cls: type[G]
@@ -294,13 +415,78 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
     _counter: itertools.count[int]
     _group_ids: itertools.count[int]
 
-    def _enqueue(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> H:
-        """Queue one task and return its handle — implemented by each concrete queue.
+    def _check_task(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> None:
+        """Refuse a submission this queue cannot run, before anything is admitted.
+
+        Raises:
+            TypeError: If *fn* is not callable.
+        """
+        if not callable(fn):
+            raise TypeError(f"task must be callable, not {type(fn).__name__}")
+
+    def _push(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> H:
+        """Admit one validated task and return its handle — implemented by each concrete queue.
 
         Raises:
             NotImplementedError: Always; subclasses must override this.
         """
         raise NotImplementedError
+
+    def _enqueue(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> H:
+        """Validate and admit one task.
+
+        Returns:
+            The handle for the new task.
+        """
+        self._check_task(fn, args, opts)
+        return self._push(fn, args, opts)
+
+    def _admit(self, plan: Iterable[tuple[Any, tuple[Any, ...]]], opts: TaskOptions, room: int | None = None) -> list[H]:
+        """Admit a batch, leaving none of it behind if it cannot all be admitted.
+
+        A list is validated in full, and measured against *room*, before its
+        first task is admitted.  A lazy iterable is admitted as it is read, so
+        a bounded queue's back-pressure still limits how much of the input is
+        in memory, and each task is validated as it arrives.  Either way, if
+        anything fails part-way (the iterable raises, an entry is refused, the
+        queue is shut down or halted meanwhile), the tasks already admitted are
+        cancelled, so none is left running with its handle lost.
+
+        Args:
+            plan: One ``(callable, args)`` pair per task, in order.
+            opts: The resolved options shared by every task.
+            room: Free slots, as the caller read them from :meth:`_room` (``None``
+                when there is no limit to check).  It is taken from the caller
+                rather than read again here: a caller that sliced its input by
+                that reading must have the batch judged by the same one.
+
+        Returns:
+            One handle per task, in order.
+        """
+        # map() repeats one callable, so each is checked once — and again if an entry differs in whether it
+        # carries arguments, which is all an entry can change about the verdict.
+        checked: Any = _require_room  # A sentinel no task can be.
+        had_args = False
+        eager = False
+        if isinstance(plan, list):
+            eager = True
+            for fn, args in plan:
+                if fn is not checked or bool(args) is not had_args:
+                    self._check_task(fn, args, opts)
+                    checked, had_args = fn, bool(args)
+            _require_room(len(plan), room)
+        handles: list[H] = []
+        try:
+            for fn, args in plan:
+                if not eager and (fn is not checked or bool(args) is not had_args):
+                    self._check_task(fn, args, opts)
+                    checked, had_args = fn, bool(args)
+                handles.append(self._push(fn, args, opts))
+        except BaseException:
+            for h in handles:
+                h.cancel()
+            raise
+        return handles
 
     def _cancel_task(self, task_id: str) -> bool:
         """Cancel the task with *task_id* — implemented by each concrete queue.
@@ -335,7 +521,7 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
             A pending handle of the queue's flavour.
         """
         return self._handle_cls(
-            task_id=uuid.uuid4().hex,
+            task_id=os.urandom(16).hex(),  # 128 random bits, like uuid4().hex, without building a UUID object.
             name=opts.name or _callable_name(fn),
             priority=opts.priority,
             must_complete=opts.must_complete,
@@ -381,8 +567,15 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
         handle._mark_finished(make_result(handle, "succeeded", value=hit.value, message=note))
         return handle
 
-    def _enqueue_tracked(self, plan: list[tuple[Any, tuple[Any, ...]]], keys: list[str], opts: TaskOptions,
-                         cp: Checkpoint, namespace: str) -> list[H]:
+    def _enqueue_tracked(
+        self,
+        plan: list[tuple[Any, tuple[Any, ...]]],
+        keys: list[str],
+        opts: TaskOptions,
+        cp: Checkpoint,
+        namespace: str,
+        origin: str | None = None,
+    ) -> list[H]:
         """Submit a fan-out, skipping inputs the checkpoint already has.
 
         Args:
@@ -391,38 +584,53 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
             opts: The resolved options shared by every task.
             cp: The checkpoint to consult and record into.
             namespace: Namespace isolating this fan-out from others in the same store.
+            origin: The callable's ``module.qualname`` when *namespace* was
+                defaulted from its bare name; results another callable recorded
+                under that name are then not restored.
 
         Returns:
             One handle per input, in input order — restored handles for keys
             already recorded, live handles for everything else.
         """
-        hits = cp.lookup(namespace, keys)
-        _require_room(sum(1 for k in keys if k not in hits), self._room())
-        handles = []
-        for key, (fn, args) in zip(keys, plan, strict=True):
-            hit = hits.get(key)
-            if hit is not None:
-                handles.append(self._restored_handle(fn, opts, hit))
-                continue
-            handle = self._enqueue(fn, args, opts)
-            cp._watch(handle, namespace, key)
+        hits = cp._lookup_for(origin, namespace, keys)
+        fresh = [(i, entry) for i, (k, entry) in enumerate(zip(keys, plan, strict=True)) if k not in hits]
+        live = iter(self._admit([entry for _, entry in fresh], opts, self._room()))
+        todo = {i for i, _ in fresh}
+        handles: list[H] = []
+        for i, (key, (fn, _)) in enumerate(zip(keys, plan, strict=True)):
+            if i in todo:
+                handle = next(live)
+                cp._watch(handle, namespace, key, origin)
+            else:
+                handle = self._restored_handle(fn, opts, hits[key])
+                if iscoroutine(fn):
+                    fn.close()  # A bare coroutine that will never run: release it without a "never awaited" warning.
             handles.append(handle)
         return handles
 
-    def _map(self, fn: Any, iterable: Iterable[Any], opts: TaskOptions, checkpoint: Checkpoint | None,
-             key: Callable[[Any], Any] | None, namespace: str | None,) -> list[H]:
+    def _map(
+        self,
+        fn: Any,
+        iterable: Iterable[Any],
+        opts: TaskOptions,
+        checkpoint: Checkpoint | None,
+        key: Callable[[Any], Any] | None,
+        namespace: str | None,
+    ) -> list[H]:
         """Fan *fn* out over *iterable* (the body of :meth:`map`); see there for the arguments."""
-        room = self._room()
         if checkpoint is None:
+            room = self._room()
             if room is None:
-                return [self._enqueue(*_fan(fn, e), opts) for e in iterable]
-            entries = list(itertools.islice(iterable, room + 1))
-            _require_room(len(entries), room)
-            return [self._enqueue(*_fan(fn, e), opts) for e in entries]
+                # Nothing to count: admit as the iterable is read, so back-pressure (or a failure) stops the reading too.
+                return self._admit((_fan(fn, e) for e in iterable), opts)
+            # A queue that refuses rather than waits must know the count first; one element past the room settles it.
+            return self._admit([_fan(fn, e) for e in itertools.islice(iterable, room + 1)], opts, room)
         ns = namespace or _default_namespace(fn)
         entries = list(iterable)
         keys = [_task_key(e, key) for e in entries]
-        return self._enqueue_tracked([_fan(fn, e) for e in entries], keys, opts, checkpoint, ns)
+        # A namespace the caller chose is theirs to share; one defaulted from the bare name is checked against its origin.
+        origin = None if namespace else _origin(fn)
+        return self._enqueue_tracked([_fan(fn, e) for e in entries], keys, opts, checkpoint, ns, origin)
 
     def _group(
         self,
@@ -435,23 +643,35 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
         namespace: str | None,
     ) -> G:
         """Submit a batch as one group (the body of :meth:`group`); see there for the arguments."""
-        gid = group_id or opts.group_id or f"group-{next(self._group_ids)}"
+        stable_id = opts.group_id  # A group id the caller chose through opts= names the batch as well as group_id= does.
+        gid = group_id or stable_id or f"group-{next(self._group_ids)}"
         if opts.group_id != gid:
             opts = opts.replace(group_id=gid)
         if iterable is not None:
             return self._group_cls(gid, self._map(tasks, iterable, opts, checkpoint, key, namespace))
+        if callable(tasks):
+            raise TypeError("group(fn) needs the inputs to map over: pass group(fn, iterable), or a list of (fn, *args) tuples")
         entries = list(tasks)
         plan = [_group_entry(e) for e in entries]
         if checkpoint is None:
-            _require_room(len(plan), self._room())
-            return self._group_cls(gid, [self._enqueue(fn, args, opts) for fn, args in plan])
-        ns = namespace or group_id
+            return self._group_cls(gid, self._admit(plan, opts, self._room()))
+        ns = namespace or group_id or stable_id
         if ns is None:
             raise ValueError(
                 "checkpointing group([(fn, *args), ...]) needs a stable name — pass namespace= "
                 "(or an explicit group_id=), since a generated group id never matches on resume"
             )
-        keys = [_task_key(e, key, _call_keyable(fn, args)) for e, (fn, args) in zip(entries, plan, strict=True)]
+        if key is None:
+            keys = [canonical_key(_call_keyable(fn, args)) for fn, args in plan]
+            first: dict[str, tuple[Any, tuple[Any, ...]]] = {}
+            for k, entry in zip(keys, plan, strict=True):
+                if not _same_call(first.setdefault(k, entry), entry):
+                    raise ValueError(
+                        f"two different entries of this group would share the checkpoint key {k}, so one would be restored "
+                        "with the other's result: pass key=<callable> to tell them apart"
+                    )
+        else:
+            keys = [_task_key(e, key) for e in entries]
         return self._group_cls(gid, self._enqueue_tracked(plan, keys, opts, checkpoint, ns))
 
     def submit(self, fn: Any, /, *args: Any, opts: TaskOptions | None = None, **overrides: Any) -> H:
@@ -471,8 +691,13 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
             A :class:`~osiiso.TaskHandle` (async queue) or :class:`~osiiso.SyncTaskHandle`.
 
         Raises:
+            TypeError: If *fn* is not something this queue can run, *opts* is
+                not a :class:`~osiiso.TaskOptions`, or an override is not one of its fields.
             ~osiiso.ClosedError: If the queue is not accepting tasks.
-            ~osiiso.QueueFullError: Bounded :class:`~osiiso.AsyncQueue` only.
+            ~osiiso.QueueFullError: If a bounded :class:`~osiiso.AsyncQueue` is
+                full, or a full sync queue is fed from one of its own tasks.
+            RuntimeError: :class:`~osiiso.AsyncQueue` only — if called from a
+                thread other than the one running its event loop.
         """
         return self._enqueue(fn, args, resolve_opts(opts, overrides))
 
@@ -512,10 +737,16 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
             One handle per element, in input order.
 
         Raises:
-            TypeError: If an element is not JSON-encodable and no *key* was given.
+            TypeError: If *fn* is not something this queue can run; with a
+                checkpoint, if an element is not JSON-encodable and no *key*
+                was given, or *key* returns ``None``.
             ValueError: If a lambda is checkpointed without a *namespace*.
             ~osiiso.QueueFullError: If a bounded :class:`~osiiso.AsyncQueue`
                 cannot admit the whole batch; nothing is submitted.
+
+        Note:
+            If submission fails part-way (the iterable raises, or the queue is
+            shut down meanwhile), the tasks already admitted are cancelled.
         """
         return self._batch(self._map, fn, iterable, resolve_opts(opts, overrides), checkpoint, key, namespace)
 
@@ -564,15 +795,24 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
         """
         return self._batch(self._group, tasks, iterable, group_id, resolve_opts(opts, overrides), checkpoint, key, namespace)
 
-    def task(self, opts: TaskOptions | None = None, **overrides: Any) -> Callable[[Any], BoundTask[H, G]]:
+    @overload
+    def task(self, fn: Callable[..., Any], /) -> BoundTask[H, G]: ...
+
+    @overload
+    def task(self, opts: TaskOptions | None = None, **overrides: Any) -> Callable[[Any], BoundTask[H, G]]: ...
+
+    def task(self, opts: Any = None, **overrides: Any) -> Any:
         """Decorator binding a function to this queue.
+
+        Use it with options, ``@q.task(retries=3)``, or bare, ``@q.task``.
 
         Args:
             opts: Base :class:`~osiiso.TaskOptions` applied to every call.
             **overrides: Individual option fields, overriding *opts*.
 
         Returns:
-            A decorator that wraps the function in a :class:`BoundTask`.
+            A decorator that wraps the function in a :class:`BoundTask` (or,
+            used bare, the :class:`BoundTask` itself).
 
         Example::
 
@@ -582,6 +822,8 @@ class _SubmitPlane[H: _BaseHandle, G: _GroupBase[Any]]:
             handle = fetch("https://example.com")
             handles = fetch.map(["u1", "u2"])
         """
+        if opts is not None and not isinstance(opts, TaskOptions) and callable(opts):
+            return BoundTask(opts, self, resolve_opts(None, overrides))  # Used bare: @q.task
         eff = resolve_opts(opts, overrides)
 
         def decorator(fn: Any) -> BoundTask[H, G]:
@@ -624,16 +866,21 @@ class _QueueBase[H: _BaseHandle, G: _GroupBase[Any]](_SubmitPlane[H, G]):
         Raises:
             ValueError: If any argument falls outside its allowed range.
         """
+        for name, count in (("size", size), ("workers", workers), ("burst", burst)):
+            if count is not None and (isinstance(count, bool) or not isinstance(count, numbers.Integral)):
+                raise TypeError(f"{name} must be an int, not {type(count).__name__}")
         if size < 0:
             raise ValueError("size must be >= 0")
         if workers is not None and workers <= 0:
             raise ValueError("workers must be > 0")
-        if timeout is not None and timeout <= 0:
+        if timeout is not None and _require_number("timeout", timeout) <= 0:
             raise ValueError("timeout must be > 0")
-        if rate is not None and rate <= 0:
+        if rate is not None and _require_number("rate", rate) <= 0:
             raise ValueError("rate must be > 0")
         if burst < 1:
             raise ValueError("burst must be >= 1")
+        for name, hook in (("on_start", on_start), ("on_complete", on_complete), ("on_retry", on_retry)):
+            _require_sync_callback(name, hook)
         if mode not in ("finite", "infinite"):
             raise ValueError("mode must be 'finite' or 'infinite'")
         if fail_policy not in ("continue", "fail_first"):
@@ -654,6 +901,7 @@ class _QueueBase[H: _BaseHandle, G: _GroupBase[Any]](_SubmitPlane[H, G]):
         self._results: list[TaskResult] = []
         self._waiting: dict[str, _Task] = {}
         self._running = False
+        self._shutting_down = 0  # shutdown() calls in flight; reset() leaves it alone, and refuses while it is set.
         self._group_ids = itertools.count()  # never reset, so generated group ids stay unique for the queue's life
         self._reset_state()
 
@@ -670,17 +918,21 @@ class _QueueBase[H: _BaseHandle, G: _GroupBase[Any]](_SubmitPlane[H, G]):
     def clear_results(self) -> None:
         """Discard accumulated results to free memory (call it between runs, not during one)."""
         self._results.clear()
+        self._mark = 0
 
     def _reset_state(self) -> None:
         """(Re)initialise the per-lifecycle counters and flags."""
         self._counter = itertools.count()
         self._wids = itertools.count(1)
+        self._mark = 0  # Results before this index were reported by an earlier run().
         self._outstanding = 0
         self._accepting = True
         self._halt = False
         self._closed = False
         self._started = False
         self._timed_out = False
+        self._stopping = 0  # Calls currently inside _stop_workers.
+        self._stops = 0  # Stop sentinels issued and not yet consumed.
 
     def _backlog(self) -> int:
         """Tasks that are ready or running right now — implemented by each engine.

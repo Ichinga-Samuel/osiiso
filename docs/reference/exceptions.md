@@ -1,16 +1,23 @@
 # Exceptions
 
-All exceptions raised by osiiso descend from `OsiisoError`.
+All of osiiso's own exception classes descend from `OsiisoError`.
 
 ```python
 from osiiso import OsiisoError, ClosedError, QueueFullError, ExecutionError
 ```
 
+Misuse is reported with the built-in exceptions instead: `TypeError` and
+`ValueError` for invalid arguments, `RuntimeError` for a call made at the wrong
+time (a second `run()` while one is in progress, or a blocking lifecycle call
+from inside the queue), and `TimeoutError` when a blocking wait on a handle or
+group runs out of time.
+
 ---
 
 ## OsiisoError
 
-Base exception for the osiiso package. Catch this to handle all library errors:
+Base exception for the osiiso package. Catch this to handle every
+osiiso-specific error:
 
 ```python
 try:
@@ -26,7 +33,8 @@ except osiiso.OsiisoError:
 Raised when a task is submitted to a queue that is closed or shutting down.
 
 Thrown by `submit()`, `map()`, and `group()` after `shutdown()` has been called
-or after the context manager block exits.
+or after the context manager block exits. `start()` and `run()` raise it too on
+a queue that has been shut down; `reset()` reopens the queue.
 
 ```python
 await q.shutdown()
@@ -67,6 +75,9 @@ Raised by:
 - `q.run(strict=True)`
 - `summary.raise_for_errors()`
 - `group.values()` and `amap()`/`tmap()`/`pmap()` (when any task failed **or was cancelled**)
+
+The first failed task's own exception is chained as the error's `__cause__`, so
+the traceback shows what actually went wrong.
 
 ```python
 try:

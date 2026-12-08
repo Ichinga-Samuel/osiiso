@@ -5,7 +5,8 @@ Run it from the repository root:
     python examples/feature_gallery.py
 
 Each section is self-contained and prints what it shows. The whole tour takes a few
-seconds, most of it spent starting ProcessQueue subprocesses.
+seconds, most of it spent starting ProcessQueue subprocesses. It writes no files: even
+the checkpoint section keeps its store in memory.
 """
 
 from __future__ import annotations
@@ -121,7 +122,7 @@ async def async_queue_gallery() -> None:
     print("Detached    :", audit.value(), audit.metadata, "| in summary:", audit.task_id in summary.by_task_id())
     print("Hooks       :", {kind: events.count(kind) for kind in ("start", "retry", "complete")})
 
-    # A queue can run again and again; each summary covers only its own run.
+    # A queue can run again and again; each summary covers the work finished since the previous run.
     handles: list[osiiso.TaskHandle] = q.map(async_fetch, [("slow", 0.3), ("fast", 0.01), ("mid", 0.15)])
     await q.start()
     print("as_completed:", [handle.value() async for handle in osiiso.as_completed(handles)])

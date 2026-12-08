@@ -1,8 +1,13 @@
-"""Public exception hierarchy — everything osiiso raises descends from :class:`OsiisoError`."""
+"""Public exception hierarchy — the errors osiiso defines descend from :class:`OsiisoError`.
+
+Misuse of the API raises the usual built-ins instead: ``TypeError`` and
+``ValueError`` for bad arguments, ``RuntimeError`` for a call made at the
+wrong time or from the wrong place, ``TimeoutError`` for a wait that ran out.
+"""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .result import TaskResult
@@ -48,3 +53,8 @@ class ExecutionError(OsiisoError):
         if cancelled:
             parts.append(f"{cancelled} task(s) cancelled")
         super().__init__("; ".join(parts) or "0 task(s) failed")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickle by the results: the message alone could not rebuild the error in another process."""
+        extra = {name: value for name, value in self.__dict__.items() if name != "results"}  # Notes and the like.
+        return type(self), (self.results,), extra or None

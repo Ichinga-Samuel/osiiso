@@ -42,6 +42,9 @@ so the global event-loop policy is never modified.
 ```python
 import osiiso
 
+async def work(n: int) -> int:
+    return n * 2
+
 async def main():
     async with osiiso.AsyncQueue(workers=4) as q:
         q.submit(work, 1)

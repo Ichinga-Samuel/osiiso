@@ -35,7 +35,7 @@ class TestRun:
         """When debug=True, asyncio runs in debug mode."""
 
         async def check_debug():
-            return asyncio.get_event_loop().get_debug()
+            return asyncio.get_running_loop().get_debug()
 
         result = run(check_debug(), use_uvloop=False, debug=True)
         assert result is True
@@ -44,7 +44,7 @@ class TestRun:
         """When debug is not set, asyncio debug mode is off."""
 
         async def check_debug():
-            return asyncio.get_event_loop().get_debug()
+            return asyncio.get_running_loop().get_debug()
 
         result = run(check_debug(), use_uvloop=False, debug=False)
         assert result is False
@@ -53,7 +53,7 @@ class TestRun:
         """use_uvloop=False runs with the standard asyncio loop."""
 
         async def get_loop_type():
-            return type(asyncio.get_event_loop()).__name__
+            return type(asyncio.get_running_loop()).__name__
 
         result = run(get_loop_type(), use_uvloop=False)
         # On Windows the default is ProactorEventLoop or SelectorEventLoop

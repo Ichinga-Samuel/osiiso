@@ -16,6 +16,9 @@ Quick start::
     values = osiiso.tmap(process, items, workers=8)
 """
 
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _version
+
 from .asyncqueue import AsyncQueue
 from .checkpoint import Checkpoint
 from .exceptions import ClosedError, ExecutionError, OsiisoError, QueueFullError
@@ -28,6 +31,11 @@ from .result import RunSummary, TaskResult
 from .sharedqueue import SharedQueue
 from .shortcuts import amap, pmap, tmap
 from .threadqueue import ThreadQueue
+
+try:
+    __version__ = _version("osiiso")
+except _PackageNotFoundError:  # Running from a source tree that was never installed.
+    __version__ = "0+unknown"
 
 __all__ = [
     # Core queues

@@ -1032,8 +1032,8 @@ class TestEngineRegressions:
         assert group.cancel() == 20_000
         # Linear takes well under a second; the old quadratic drain would take many minutes.
         assert time.perf_counter() - start < 10.0
-        summary = await q.run()  # Nothing left to run: cancellations predate this run's window.
-        assert summary.total_submitted == 0
+        summary = await q.run()  # Nothing left to run; the summary reports what finished since the last run.
+        assert summary.total_submitted == summary.cancelled == 20_000
         assert sum(r.status == "cancelled" for r in q.results) == 20_000
         assert q.stats["pending"] == 0
 

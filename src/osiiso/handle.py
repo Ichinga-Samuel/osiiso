@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator
 from concurrent.futures import CancelledError
+from inspect import iscoroutinefunction
 from logging import getLogger
 from typing import Any, Literal
 
@@ -20,6 +22,46 @@ from .result import TaskResult
 logger = getLogger(__name__)
 
 TaskState = Literal["pending", "running", "retrying", "succeeded", "failed", "cancelled"]
+
+# Before Python 3.14, a Windows thread blocked on a lock cannot be interrupted, so Ctrl+C went
+# unnoticed until the wait ended on its own.  Waiting in slices lets KeyboardInterrupt through.
+_SLICE: float | None = 0.2 if sys.platform == "win32" and sys.version_info < (3, 14) else None
+
+
+def _wait_for(cond: threading.Condition, predicate: Callable[[], bool], timeout: float | None = None) -> bool:
+    """``cond.wait_for(predicate, timeout)`` that Ctrl+C can interrupt on every platform (lock held by the caller).
+
+    Returns:
+        ``True`` once *predicate* holds, ``False`` if *timeout* elapsed first.
+    """
+    if _SLICE is None:
+        return cond.wait_for(predicate, timeout)
+    deadline = None if timeout is None else time.perf_counter() + timeout
+    while not predicate():
+        if deadline is None:
+            cond.wait(_SLICE)
+            continue
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return False
+        cond.wait(min(_SLICE, remaining))
+    return True
+
+
+def _wait_event(event: threading.Event, timeout: float | None = None) -> bool:
+    """``event.wait(timeout)`` that Ctrl+C can interrupt on every platform."""
+    if _SLICE is None:
+        return event.wait(timeout)
+    deadline = None if timeout is None else time.perf_counter() + timeout
+    while not event.is_set():
+        if deadline is None:
+            event.wait(_SLICE)
+            continue
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return False
+        event.wait(min(_SLICE, remaining))
+    return True
 
 
 class _BaseHandle:
@@ -64,7 +106,7 @@ class _BaseHandle:
         *,
         task_id: str,
         name: str,
-        priority: int,
+        priority: float,
         must_complete: bool,
         created_at: float,
         cancel_fn: Callable[[str], bool],
@@ -159,7 +201,12 @@ class _BaseHandle:
 
         Callbacks run in the thread (or event loop) that resolved the task;
         exceptions are logged and swallowed.
+
+        Raises:
+            TypeError: If *fn* is a coroutine function — a callback is called, not awaited.
         """
+        if iscoroutinefunction(fn):
+            raise TypeError("a done callback must be a plain function, not a coroutine function: it is called, not awaited")
         with self._lock:
             if self._result is None:
                 if self._callbacks is None:
@@ -306,9 +353,9 @@ class SyncTaskHandle(_BaseHandle):
     _cancelled_error = CancelledError
 
     def __init__(self, **kwargs: Any) -> None:
-        """Initialise the handle with a condition over the shared lock (see :class:`_BaseHandle`)."""
+        """Initialise the handle (see :class:`_BaseHandle`); its condition is built by the first waiter."""
         super().__init__(**kwargs)
-        self._cond = threading.Condition(self._lock)
+        self._cond: threading.Condition | None = None  # Most handles are never waited on, so it is made on demand.
 
     def wait(self, timeout: float | None = None) -> TaskResult:
         """Block until the task finishes and return its :class:`~osiiso.TaskResult`.
@@ -319,11 +366,16 @@ class SyncTaskHandle(_BaseHandle):
         Raises:
             TimeoutError: If *timeout* seconds elapse first.
         """
-        with self._cond:
-            if not self._cond.wait_for(lambda: self._result is not None, timeout=timeout):
-                raise TimeoutError("result not ready")
+        with self._lock:
+            if self._result is None:
+                cond = self._cond
+                if cond is None:
+                    cond = self._cond = threading.Condition(self._lock)
+                if not _wait_for(cond, lambda: self._result is not None, timeout):
+                    raise TimeoutError("result not ready")
             return self._result  # type: ignore[return-value]
 
     def _finish_locked(self) -> None:
         """Wake every thread blocked in :meth:`wait` (lock held)."""
-        self._cond.notify_all()
+        if self._cond is not None:
+            self._cond.notify_all()

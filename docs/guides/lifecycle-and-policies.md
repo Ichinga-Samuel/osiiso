@@ -60,22 +60,28 @@ Use `shutdown(force=True)` to cancel all pending and active work immediately.
 
 ## Reset and Reuse
 
-After a `run()`, reuse the same queue object with `reset()`:
+A queue can `run()` again and again: submit more work, then call `run()`.
+Nothing needs resetting in between.
+
+`reset()` is for reusing a queue that has been **shut down**:
 
 ```python
-async with osiiso.AsyncQueue(workers=4) as q:
-    q.submit(fetch, "first-batch")
-    await q.run()
+q = osiiso.AsyncQueue(workers=4)
+q.submit(fetch, "first-batch")
+await q.run()
+await q.shutdown()   # closed: submit() would now raise ClosedError
 
-    q.reset()
+q.reset()            # reopen it
 
-    q.submit(fetch, "second-batch")
-    await q.run()
+q.submit(fetch, "second-batch")
+await q.run()
+await q.shutdown()
 ```
 
 !!! note "What `reset()` clears"
-    `reset()` clears results, handles, and internal state. It reopens the queue
-    for new submissions. You cannot call `reset()` while `run()` is in progress.
+    `reset()` cancels anything still pending, clears the accumulated results,
+    and reopens the queue for new submissions. It raises `RuntimeError` while
+    `run()` is in progress or while workers are still alive.
 
 Use `clear_results()` to free stored result history without resetting the entire
 queue:
@@ -150,7 +156,7 @@ The `on_timeout` parameter controls what happens when a run times out:
 
 ### Complete (Default)
 
-`on_timeout="complete"` cancels ordinary pending work but lets
+`on_timeout="complete"` cancels ordinary work, queued or running, but lets
 `must_complete=True` tasks finish:
 
 ```python
@@ -175,7 +181,9 @@ q = osiiso.AsyncQueue(on_timeout="cancel")
 ## Lifecycle Hooks
 
 Hooks are **synchronous callbacks** that fire at key points in task execution.
-Exceptions raised inside hooks are logged but never crash the queue.
+Exceptions raised inside hooks are logged but never crash the queue. A hook
+must be a plain function: a coroutine function is rejected with `TypeError`
+when the queue is created.
 
 ```python
 def on_start(handle):
@@ -196,9 +204,16 @@ q = osiiso.AsyncQueue(
 
 | Hook | Signature | When |
 |------|-----------|------|
-| `on_start` | `(handle) -> None` | Just before a task begins executing |
+| `on_start` | `(handle) -> None` | Just before each attempt begins, so again on every retry |
 | `on_complete` | `(result) -> None` | Immediately after a task finishes (any status) |
 | `on_retry` | `(handle, exception) -> None` | Before a retry attempt |
+
+!!! warning "Stopping a queue from inside"
+    Tasks, hooks, and done-callbacks run inside the queue, so the blocking
+    lifecycle calls (`run()`, `join()`, `shutdown()` without `force`, and
+    `reset()`) raise `RuntimeError` there instead of waiting for their own
+    caller. To stop a queue from inside, call `q.cancel()` or
+    `q.shutdown(force=True)`.
 
 ---
 
@@ -206,16 +221,27 @@ q = osiiso.AsyncQueue(
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Created: __init__()
-    Created --> Started: start() / __enter__
+    [*] --> Idle: __init__()
+    Idle --> Started: start() / __enter__
+    Idle --> Running: run()
     Started --> Running: run()
-    Running --> Started: run() returns
-    Started --> Reset: reset()
-    Reset --> Started: start()
-    Started --> Shutdown: shutdown() / __exit__
-    Running --> Shutdown: timeout / error
-    Shutdown --> [*]
+    Running --> Idle: run() returns
+    Idle --> Closed: shutdown() / __exit__
+    Started --> Closed: shutdown() / __exit__
+    Running --> Closed: shutdown() / cancel()
+    Closed --> Idle: reset()
+    Closed --> [*]
 ```
+
+- **Idle**: the queue accepts submissions, but no workers are running. Tasks
+  wait for the next `start()`, `run()`, or `join()`, or for the context
+  manager to exit.
+- **Started**: workers are running, so submitted tasks begin at once.
+- **Running**: `run()` is waiting for the outstanding work. A `mode="finite"`
+  run stops its workers when it returns, and so does a run that timed out, which
+  leaves the queue idle, not closed.
+- **Closed**: the queue has been shut down, and submissions raise `ClosedError`
+  until `reset()`.
 
 ---
 

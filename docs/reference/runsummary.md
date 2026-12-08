@@ -6,13 +6,18 @@
 from osiiso import RunSummary
 ```
 
+A summary returned by `run()` covers every task that finished since the
+previous `run()` returned (or since the queue was created, reset, or had its
+results cleared), `detached` tasks excluded. `group.wait()` returns one for
+the group's own tasks.
+
 ---
 
 ## Fields
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `total_submitted` | `int` | Total tasks in this run |
+| `total_submitted` | `int` | Total tasks covered by this summary |
 | `succeeded` | `int` | Succeeded count |
 | `failed` | `int` | Failed count |
 | `cancelled` | `int` | Cancelled count |
@@ -53,5 +58,11 @@ from osiiso import RunSummary
 
 | Method | Description |
 |--------|-------------|
-| `raise_for_errors(include_cancelled=False)` | Raise `ExecutionError` if any task failed (or was cancelled, with `include_cancelled=True`) |
+| `raise_for_errors(*, include_cancelled=False)` | Raise `ExecutionError` if any task failed (or was cancelled, with `include_cancelled=True`) |
 | `display()` | Print human-readable summary to stdout |
+
+### Construction
+
+| Method | Description |
+|--------|-------------|
+| `RunSummary.from_results(results, *, run_start=None, timed_out=False)` | Build a summary from results you already hold, such as `queue.results`. Without `run_start`, `duration` spans the results, from the earliest `created_at` to the latest `finished_at` |

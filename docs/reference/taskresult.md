@@ -14,13 +14,13 @@ from osiiso import TaskResult
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `task_id` | `str` | UUID hex identifier |
+| `task_id` | `str` | Unique hex identifier |
 | `name` | `str` | Human-readable name |
 | `status` | `str` | `"succeeded"`, `"failed"`, or `"cancelled"` |
 | `value` | `Any` | Return value (succeeded only) |
 | `exception` | `BaseException \| None` | Exception (failed only) |
 | `attempts` | `int` | Total execution attempts |
-| `priority` | `int` | Priority level |
+| `priority` | `int \| float` | Priority level |
 | `must_complete` | `bool` | Whether protected from cancellation |
 | `group_id` | `str \| None` | Group identifier |
 | `detached` | `bool` | Excluded from `run()` aggregation |

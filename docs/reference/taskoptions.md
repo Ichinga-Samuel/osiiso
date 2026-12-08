@@ -12,7 +12,7 @@ from osiiso import TaskOptions
 
 ```python
 TaskOptions(
-    priority: int = 3,
+    priority: float = 3,
     must_complete: bool = False,
     timeout: float | None = None,
     retries: int = 0,
@@ -37,8 +37,8 @@ after construction.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `priority` | `int \| float` | `3` | Scheduling priority. Lower numbers run first. Must be a finite number: anything else raises `TypeError` (or `ValueError` for NaN and infinity), because one incomparable value would break the queue's ordering. |
-| `must_complete` | `bool` | `False` | Protected from cancellation during graceful shutdown. |
-| `timeout` | `float \| None` | `None` | Per-task time limit in seconds. |
+| `must_complete` | `bool` | `False` | Survives a `fail_first` abort and a run timeout (unless `on_timeout="cancel"`). `shutdown(force=True)`, `queue.cancel()`, and cancelling its handle still stop it. |
+| `timeout` | `float \| None` | `None` | Time limit in seconds for each attempt (`None` = no limit). |
 | `retries` | `int` | `0` | Additional attempts after the initial failure. |
 | `retry_delay` | `float` | `0.0` | Seconds before the first retry. |
 | `backoff` | `float` | `1.0` | Multiplier applied to delay after each retry. |
@@ -70,6 +70,9 @@ urgent = base.replace(priority=0, name="urgent")
 
 | Condition | Exception |
 |-----------|-----------|
+| `priority`, `timeout`, `retry_delay`, `backoff`, `delay`, or `run_at` is not a number | `TypeError` |
+| Any of those is NaN or infinite | `ValueError` |
+| `retries` is not an integer | `TypeError` |
 | `timeout <= 0` | `ValueError` |
 | `retries < 0` | `ValueError` |
 | `retry_delay < 0` | `ValueError` |

@@ -47,9 +47,9 @@ q.submit(fetch, url2, opts=urgent)     # priority=0
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `priority` | `int` | `3` | Scheduling priority. **Lower numbers run first.** |
-| `must_complete` | `bool` | `False` | If `True`, task is protected from cancellation during graceful shutdown. |
-| `timeout` | `float \| None` | `None` | Per-task time limit in seconds. `None` = no limit. |
+| `priority` | `int \| float` | `3` | Scheduling priority. **Lower numbers run first.** |
+| `must_complete` | `bool` | `False` | If `True`, the task survives a run timeout (unless `on_timeout="cancel"`) and a `fail_first` abort. |
+| `timeout` | `float \| None` | `None` | Time limit in seconds for each attempt. `None` = no limit. |
 | `retries` | `int` | `0` | Number of retry attempts after the initial failure. |
 | `retry_delay` | `float` | `0.0` | Seconds to wait before the first retry. |
 | `backoff` | `float` | `1.0` | Multiplier applied to the delay after each retry. |
@@ -136,6 +136,7 @@ TaskOptions(timeout=0)          # ValueError: timeout must be > 0
 TaskOptions(retries=-1)         # ValueError: retries must be >= 0
 TaskOptions(delay=1, run_at=2)  # ValueError: delay and run_at are mutually exclusive
 TaskOptions(backoff=0)          # ValueError: backoff must be > 0
+TaskOptions(priority="high")    # TypeError: priority must be an int or float, not str
 ```
 
 Unknown keyword arguments passed to `submit()` also raise immediately:

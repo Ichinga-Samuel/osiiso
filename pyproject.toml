@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "osiiso"
-version = "1.1.0"
+version = "1.2.0"
 description = "Structured concurrency and parallelism for asyncio, threading, and multiprocessing using queues."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -31,12 +31,14 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 dependencies = []
 
 [project.optional-dependencies]
-uvloop = ["uvloop>=0.19"]
+uvloop = ["uvloop>=0.21; sys_platform != 'win32'"]
 docs = [
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.5",
@@ -47,10 +49,11 @@ dev = [
     "coverage[toml]>=7.10.5",
     "mkdocs>=1.6.1",
     "mypy>=1.15",
-    "pytest>=8.4.1",
-    "pytest-asyncio>=1.1.0",
-    "pytest-timeout>=2.3",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-timeout>=2.4.0",
     "ruff>=0.12.10",
+    "twine>=6.1",
 ]
 
 [project.urls]
@@ -58,6 +61,7 @@ Homepage = "https://github.com/Ichinga-Samuel/osiiso"
 Documentation = "https://ichinga-samuel.github.io/osiiso/"
 Repository = "https://github.com/Ichinga-Samuel/osiiso"
 Issues = "https://github.com/Ichinga-Samuel/osiiso/issues"
+Changelog = "https://github.com/Ichinga-Samuel/osiiso/blob/master/CHANGELOG.md"
 
 [tool.setuptools]
 include-package-data = true
@@ -73,15 +77,26 @@ include = ["osiiso*"]
 osiiso = ["py.typed"]
 
 [tool.pytest.ini_options]
-asyncio_default_fixture_loop_scope = "function"
+minversion = "9.2"
+# Unknown options and markers, duplicate parametrization ids, and passing xfails are errors.
+strict = true
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
 testpaths = ["tests"]
+# The suite is warning-free: a new warning (an unclosed resource, a coroutine never awaited) fails it.
+filterwarnings = ["error"]
 # A deadlock regression must fail the build, not hang it (on Windows the run stops at the first timeout).
 timeout = 120
 
 [tool.coverage.run]
 branch = true
 source = ["osiiso"]
+# ProcessQueue runs task code in child processes: measure those too. Each process writes its own
+# data file, so run "coverage combine" before "coverage report".
+concurrency = ["thread", "multiprocessing"]
+parallel = true
+sigterm = true
 
 [tool.coverage.report]
 fail_under = 85
@@ -97,6 +112,9 @@ select = ["B", "E", "F", "I", "UP"]
 
 [tool.ruff.format]
 skip-magic-trailing-comma = true
+# Ruff 0.15+ also formats Python blocks in Markdown. The samples in README.md and docs/ are laid out
+# for reading (aligned comments, short lines), so they are left as written.
+exclude = ["*.md"]
 
 [tool.ruff.lint.isort]
 split-on-trailing-comma = false

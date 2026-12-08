@@ -18,9 +18,11 @@ class TaskOptions:
 
     Attributes:
         priority: Scheduling priority, a finite int or float; lower values run first. Default ``3``.
-        must_complete: If ``True``, the task survives timeouts, ``fail_first``
-            aborts, and graceful cancellation. Only ``shutdown(force=True)``
-            or an explicit ``handle.cancel()`` stops it.
+        must_complete: If ``True``, the task survives a run timeout (under the
+            default ``on_timeout="complete"``) and ``fail_first`` aborts. A
+            forced stop (``shutdown(force=True)``, ``queue.cancel()``, a run
+            timeout under ``on_timeout="cancel"``) or an explicit
+            ``handle.cancel()`` still stops it.
         timeout: Per-attempt execution time limit in seconds (``None`` = no limit).
         retries: Additional attempts after the initial failure.
         retry_delay: Seconds to wait before the first retry.
@@ -41,7 +43,7 @@ class TaskOptions:
         q.submit(fetch, url2, retries=3, retry_delay=1.0)  # inline, same effect
     """
 
-    priority: int = 3
+    priority: float = 3
     must_complete: bool = False
     timeout: float | None = None
     retries: int = 0
@@ -58,24 +60,26 @@ class TaskOptions:
         """Validate the field ranges and the ``delay``/``run_at`` exclusivity.
 
         Raises:
-            TypeError: If ``priority`` is not a real number.
-            ValueError: If a field is out of range or both scheduling fields are set.
+            TypeError: If a numeric field is not a number, or ``retries`` is not an int.
+            ValueError: If a field is out of range or not finite, or both scheduling fields are set.
         """
         # Priorities are compared inside the queue's heap, so one incomparable value would break it.
-        if isinstance(self.priority, bool) or not isinstance(self.priority, numbers.Real):
-            raise TypeError(f"priority must be an int or float, not {type(self.priority).__name__}")
-        if not math.isfinite(self.priority):
-            raise ValueError("priority must be finite")
-        if self.timeout is not None and self.timeout <= 0:
-            raise ValueError("timeout must be > 0")
+        _require_number("priority", self.priority)
+        if isinstance(self.retries, bool) or not isinstance(self.retries, numbers.Integral):
+            raise TypeError(f"retries must be an int, not {type(self.retries).__name__}")
         if self.retries < 0:
             raise ValueError("retries must be >= 0")
-        if self.retry_delay < 0:
+        # A NaN or infinite duration slips past a range check and then breaks the engine's timers.
+        if self.timeout is not None and _require_number("timeout", self.timeout) <= 0:
+            raise ValueError("timeout must be > 0")
+        if _require_number("retry_delay", self.retry_delay) < 0:
             raise ValueError("retry_delay must be >= 0")
-        if self.backoff <= 0:
+        if _require_number("backoff", self.backoff) <= 0:
             raise ValueError("backoff must be > 0")
-        if self.delay is not None and self.delay < 0:
+        if self.delay is not None and _require_number("delay", self.delay) < 0:
             raise ValueError("delay must be >= 0")
+        if self.run_at is not None:
+            _require_number("run_at", self.run_at)
         if self.delay is not None and self.run_at is not None:
             raise ValueError("delay and run_at are mutually exclusive")
 
@@ -89,6 +93,20 @@ class TaskOptions:
             A new, validated :class:`TaskOptions`.
         """
         return dataclasses.replace(self, **overrides)
+
+
+def _require_number(name: str, value: Any) -> Any:
+    """Return *value* if it is a finite real number (and not a ``bool``).
+
+    Raises:
+        TypeError: If *value* is not a real number.
+        ValueError: If *value* is NaN or infinite.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{name} must be an int or float, not {type(value).__name__}")
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    return value
 
 
 OPTION_FIELDS: frozenset[str] = frozenset(f.name for f in dataclasses.fields(TaskOptions))
@@ -107,8 +125,11 @@ def resolve_opts(opts: TaskOptions | None, overrides: dict[str, Any]) -> TaskOpt
         The effective options for a submission.
 
     Raises:
-        TypeError: If *overrides* contains a name that is not a TaskOptions field.
+        TypeError: If *opts* is not a :class:`TaskOptions`, or *overrides*
+            contains a name that is not one of its fields.
     """
+    if opts is not None and not isinstance(opts, TaskOptions):
+        raise TypeError(f"opts must be a TaskOptions, not {type(opts).__name__}")
     if not overrides:
         return opts or _DEFAULT
     unknown = overrides.keys() - OPTION_FIELDS

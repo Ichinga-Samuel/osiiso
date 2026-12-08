@@ -65,7 +65,7 @@ async def fetch_hacker_news(limit: int, *, offline: bool = True, checkpoint: Che
     user_opts = feed_opts.replace(priority=2, group_id="users", name="fetch-user")
 
     # --8<-- [start:queue]
-    # One queue serves all three rounds below; each run() summarizes only its own round.
+    # One queue serves all three rounds below; each run() summarizes the work finished since the previous one.
     rate = None if offline else LIVE_RATE
     async with AsyncQueue(workers=8, rate=rate, burst=8, timeout=60, on_complete=on_complete, on_retry=on_retry) as q:
         # --8<-- [end:queue]

@@ -405,7 +405,7 @@ class TestReviewFindings:
             assert grp.values() == ("A", "B")
         assert sorted(calls) == ["a", "b"]  # the second run restored both
 
-    def test_partial_binding_an_unsortable_dict_is_keyed_by_type(self, store):
+    def test_partial_binding_an_unsortable_dict_is_keyed_by_its_repr(self, store):
         from osiiso.core import _bound_value
 
         def lookup(table, k):
@@ -413,7 +413,7 @@ class TestReviewFindings:
 
         # json.dumps accepts mixed key types, but canonical_key's sort_keys=True does not.
         mixed = {1: "a", "b": 2}
-        assert _bound_value(mixed) == "<dict>"
+        assert _bound_value(mixed) == "<dict:{'b': 2, 1: 'a'}>"  # Items sorted: equal dicts share a key whatever their order.
         with ThreadQueue(workers=1) as q:
             grp = q.group([(partial(lookup, mixed), "b")], checkpoint=store, namespace="mixed")
             q.run(strict=True)

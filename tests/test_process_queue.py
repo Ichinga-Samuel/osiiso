@@ -270,7 +270,7 @@ class TestHandleExtended:
         """handle.value() on succeeded task returns the result."""
         with ProcessQueue(workers=1) as q:
             h = q.submit(double, 5)
-            h.wait(timeout=5)
+            h.wait(timeout=60)  # Generous: starting a subprocess can take seconds on a loaded runner.
         assert h.value() == 10
 
     def test_handle_done(self):

@@ -7,6 +7,7 @@ ever mutated.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Coroutine
 from typing import Any
 
@@ -48,6 +49,8 @@ def run[T](coro: Coroutine[Any, Any, T], *, use_uvloop: bool | None = None, debu
     """
     factory = None
     if use_uvloop is True and not _check_uvloop():
+        if sys.platform == "win32":
+            raise ImportError("uvloop is not installed, and it does not support Windows: call run() without use_uvloop=True")
         raise ImportError("uvloop is not installed. Install it with: pip install osiiso[uvloop]")
     if use_uvloop is not False and _check_uvloop():
         import uvloop

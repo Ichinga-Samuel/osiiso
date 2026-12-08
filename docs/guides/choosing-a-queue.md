@@ -39,6 +39,8 @@ async with osiiso.AsyncQueue(workers=8) as q:
 - Regular sync functions are automatically offloaded via `asyncio.to_thread()`
 - Handles are **awaitable**: `result = await handle`
 - Supports `as_completed()` for streaming results
+- Once the queue is running, `submit()` belongs to the event loop's thread; from any other thread
+  it raises `RuntimeError` (use [`SharedQueue`](#sharedqueue) there)
 
 Use `osiiso.run()` as your top-level entry point:
 
@@ -141,7 +143,7 @@ if __name__ == "__main__":
 
 ## Shared Constructor Options
 
-All three queues accept these constructor parameters:
+Every queue accepts these constructor parameters:
 
 ```python
 queue = osiiso.AsyncQueue(
@@ -169,9 +171,43 @@ queue = osiiso.AsyncQueue(
 | `on_timeout` | `str` | `"complete"` | On run timeout: `"complete"` lets `must_complete` tasks finish; `"cancel"` stops all |
 | `rate` | `float \| None` | `None` | Max task attempts per second across all workers |
 | `burst` | `int` | `1` | With `rate`, attempts that may start back-to-back after idle |
-| `on_start` | `callable` | `None` | Called when a task begins |
+| `on_start` | `callable` | `None` | Called as each attempt begins |
 | `on_complete` | `callable` | `None` | Called when a task finishes |
 | `on_retry` | `callable` | `None` | Called before a retry attempt |
+
+The three hooks must be plain functions; a coroutine function is rejected with `TypeError`.
+
+---
+
+## Troubleshooting
+
+**`ProcessQueue` cannot pickle my task, or the script starts over in every subprocess.**
+Guard the entry point with `if __name__ == "__main__":` and define task functions at module top level.
+On most platforms each subprocess imports your main module, so unguarded code runs again there
+(Python's error mentions the "bootstrapping phase"). The callable and its arguments are pickled to
+reach the subprocess, so lambdas, closures, and nested functions cannot be used.
+
+**My `run()` never returns.**
+A finite `run()` waits for every outstanding task, so one task that never finishes holds it forever.
+Give tasks a `timeout=`, or bound the whole run with `run(timeout=...)` (which still waits for
+`must_complete` tasks unless `on_timeout="cancel"`). A `mode="infinite"` queue is different: its `run()`
+blocks until `shutdown()` by design.
+
+**I need to stop the queue from inside a task.**
+Call `q.cancel()`. The blocking calls (`run()`, `join()`, `shutdown()` without `force`, and `reset()`)
+raise `RuntimeError` from the queue's own tasks, hooks, and done-callbacks, because they would wait for
+their own caller.
+
+**My hook or callback raised, but the queue carried on.**
+osiiso logs under the `"osiiso"` logger. Exceptions raised by hooks and done-callbacks are logged there
+with their traceback, never raised, so the queue keeps running. With no logging configured, Python
+prints them to stderr; configure logging to route or format them:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+```
 
 ---
 

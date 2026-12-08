@@ -5,11 +5,6 @@ repo_url: https://github.com/Ichinga-Samuel/osiiso
 repo_name: Ichinga-Samuel/osiiso
 copyright: Copyright &copy; 2026 Ichinga Samuel
 
-# The review guide links into src/ and tests/ so it can be read beside the code in the repository;
-# it is not part of the published site.
-exclude_docs: |
-  review-guide.md
-
 theme:
   name: material
   language: en
@@ -65,8 +60,6 @@ nav:
   - Examples:
       - Feature Gallery: examples/feature-gallery.md
       - Hacker News Pipeline: examples/hacker-news-pipeline.md
-  - Internals:
-      - Codebase Walkthrough: internals.md
   - API Reference:
       - Overview: reference/index.md
       - AsyncQueue: reference/asyncqueue.md

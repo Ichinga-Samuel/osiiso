@@ -47,6 +47,9 @@ from osiiso import (
 )
 ```
 
+These 22 names are `osiiso.__all__`. From 1.2.0, `osiiso.__version__` holds the
+installed version.
+
 ---
 
 ## Reference Pages

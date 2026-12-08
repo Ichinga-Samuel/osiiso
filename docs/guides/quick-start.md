@@ -81,9 +81,10 @@ if __name__ == "__main__":
     print(summary.values)
 ```
 
-!!! warning "ProcessQueue on Windows"
-    Always guard `ProcessQueue` usage with `if __name__ == "__main__":` on
-    Windows. Keep task functions at module top level so they can be pickled.
+!!! warning "Guard the entry point"
+    Always guard `ProcessQueue` usage with `if __name__ == "__main__":`. Windows
+    and macOS require it, and so does Linux from Python 3.14. Keep task
+    functions at module top level so they can be pickled.
 
 ---
 

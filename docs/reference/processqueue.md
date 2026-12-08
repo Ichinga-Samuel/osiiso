@@ -12,6 +12,14 @@ respawned for the next task), and a crashed worker is reported as that task's
 failure while the pool recovers automatically.  Pool subprocesses are
 daemonic, so task code must not spawn multiprocessing children of its own.
 
+A per-task `timeout` starts when the task starts executing in the subprocess:
+interpreter start-up, imports, and the `initializer` are not charged to it.
+
+An exception raised in a subprocess is re-raised in the parent with its remote
+traceback attached as the exception's `__cause__`. An exception that cannot be
+rebuilt in the parent (it does not survive pickling) arrives as a
+`RuntimeError` that names the original.
+
 ```python
 from osiiso import ProcessQueue
 ```
@@ -31,7 +39,7 @@ ProcessQueue(
     on_timeout: Literal["cancel", "complete"] = "complete",
     rate: float | None = None,
     burst: int = 1,
-    context: Any = None,
+    context: multiprocessing.context.BaseContext | None = None,
     initializer: Callable[..., Any] | None = None,
     initargs: tuple = (),
     on_start: Callable[[SyncTaskHandle], Any] | None = None,
@@ -40,11 +48,13 @@ ProcessQueue(
 )
 ```
 
-Accepts all the same parameters as [`ThreadQueue`](threadqueue.md), plus:
+Accepts all the same parameters as [`ThreadQueue`](threadqueue.md), plus
+`context`; `initializer` and `initargs` run inside each subprocess rather than
+in each thread:
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `context` | `Any` | `None` | Custom `multiprocessing` context (e.g., `multiprocessing.get_context("spawn")`) |
+| `context` | `BaseContext \| None` | `None` | Custom `multiprocessing` context (e.g., `multiprocessing.get_context("spawn")`) |
 | `initializer` | `callable` | `None` | Picklable callable run once **inside each subprocess** before it accepts tasks |
 | `initargs` | `tuple` | `()` | Arguments passed to `initializer` |
 
@@ -62,7 +72,7 @@ Two differences from `ThreadQueue`:
 !!! important "Functions and arguments must be pickleable"
     - Use **top-level module functions** (not lambdas, closures, or nested functions)
     - Use **plain data types** as arguments (strings, numbers, dicts, lists)
-    - Always guard with `if __name__ == "__main__":` on Windows
+    - Always guard the entry point with `if __name__ == "__main__":`
 
 ```python
 # ✅ Top-level function — pickleable
@@ -108,9 +118,16 @@ CPU-heavy batches are the expensive kind to redo.
 
 Submit a batch and return a [`SyncTaskGroup`](groups.md#synctaskgroup).
 
+`map()` and `group()` cancel what they admitted when admission fails part-way,
+as on [`AsyncQueue`](asyncqueue.md#task-submission).
+
 ### `task(opts=None, **overrides) -> Callable`
 
-Decorator that binds a function to this queue.
+Decorator that binds a function to this queue, with or without parentheses
+(`@q.task(retries=3)` or `@q.task`). The `@` syntax rebinds the function's
+name to the bound task, after which the function can no longer be pickled by
+that name and its tasks fail. On a `ProcessQueue`, bind under a different name
+instead: `submit_score = q.task(retries=3)(score)`.
 
 ---
 
@@ -118,31 +135,53 @@ Decorator that binds a function to this queue.
 
 ### `start() -> ProcessQueue`
 
-Start worker processes. Called automatically by `run()` and `__enter__`.
+Start the workers; each spawns its subprocess when it takes its first task.
+Called automatically by `run()` and `__enter__`.
+
+**Raises:** [`ClosedError`](exceptions.md#closederror) if shutdown has completed.
 
 ### `run(timeout=None, *, strict=False, fail_policy=None) -> RunSummary`
 
-Execute all pending tasks and return a [`RunSummary`](runsummary.md). **Blocks
-the calling thread.**
+Execute all pending tasks and return a [`RunSummary`](runsummary.md) of every
+task that finished since the previous `run()` returned, including tasks that
+finished before this call on a queue that was already started. **Blocks the
+calling thread.**
 
 **Raises:** `ValueError` for a non-positive `timeout` or unknown `fail_policy`;
-`RuntimeError` if `run()` is already in progress.
+`RuntimeError` if `run()` is already in progress, or if it is called from one
+of the queue's own hooks or done-callbacks;
+[`ExecutionError`](exceptions.md#executionerror) if `strict` and any task
+failed.
+
+### `join() -> None`
+
+Block until all outstanding tasks complete. Starts the queue if needed.
 
 ### `shutdown(*, force=False) -> None`
 
-Stop the queue and terminate all subprocesses.
+Stop the queue and its subprocesses. By default all outstanding work finishes
+first; `force=True` terminates everything immediately.
 
 ### `reset() -> None`
 
-Clear results and state for reuse.
+Restore a finished or shut-down queue for reuse: cancels anything still pending
+and clears accumulated results. Raises `RuntimeError` during `run()` or
+`shutdown()`, or while workers are alive (call `shutdown()` first).
 
 ### `clear_results() -> None`
 
 Discard accumulated results.
 
-### `cancel() -> None`
+### `cancel() -> threading.Thread | None`
 
-Request immediate cancellation. Thread-safe.
+Force-shutdown the queue. Thread-safe, and safe to call from a hook or
+done-callback: it then returns the background thread performing the shutdown,
+and `None` otherwise.
+
+Like [`ThreadQueue`](threadqueue.md#lifecycle), the blocking lifecycle methods
+(`run()`, `join()`, `shutdown()` without `force`, and `reset()`) raise
+`RuntimeError` when called from one of the queue's own hooks or
+done-callbacks.
 
 ---
 
@@ -171,9 +210,10 @@ if __name__ == "__main__":
 
 ## Platform Notes
 
-- **Windows**: Always use `if __name__ == "__main__":` guard
+- **Windows**: Default start method is `spawn`; always use the `if __name__ == "__main__":` guard
 - **macOS**: Default start method is `spawn` (same as Windows)
-- **Linux**: Default start method is `fork` (faster, but `spawn` is safer)
+- **Linux**: Default start method is `fork` on Python 3.13 and `forkserver` from Python 3.14, which needs the
+  guard just as `spawn` does
 
 Use the `context` parameter to control the start method:
 

@@ -11,7 +11,6 @@ call site exactly as they do on the loop thread.
 from __future__ import annotations
 
 import concurrent.futures
-import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -83,8 +82,9 @@ class SharedQueue(AsyncQueue):
             Exception: Whatever *call* raised, re-raised at the call site.
         """
         loop = self._loop
-        if loop is None or not loop.is_running() or threading.get_ident() == self._loop_tid:
+        if loop is None or not loop.is_running() or self._on_loop_thread():
             return call(*args)
+        # call_soon_threadsafe runs _commit in a copy of this thread's context, so the task inherits the producer's.
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
 
         def _commit() -> None:

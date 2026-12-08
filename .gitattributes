@@ -1,0 +1,9 @@
+# Text files are stored with LF in the repository; the working-tree line ending follows each
+# contributor's own Git configuration (core.autocrlf / core.eol).
+* text=auto
+
+# Never apply line-ending conversion to these.
+*.sqlite3 binary
+*.png binary
+*.whl binary
+*.gz binary

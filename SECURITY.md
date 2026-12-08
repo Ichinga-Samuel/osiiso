@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Security fixes are prioritized for the current `1.x` release line.
+Security fixes are released for the latest minor release line, currently `1.2.x`.
 
 | Version | Supported |
 | --- | --- |
-| `1.x` | Yes |
-| `< 1.0` | No |
+| `1.2.x` | Yes |
+| `< 1.2` | No |
 
 ## Reporting a vulnerability
 

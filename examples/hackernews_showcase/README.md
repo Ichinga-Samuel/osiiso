@@ -26,8 +26,28 @@ Use the live Hacker News API (rate-limited to 20 requests per second):
 uv run python -m examples.hackernews_showcase --limit 20 --online
 ```
 
+## Output files
+
+A run writes two SQLite files. By default both go to the system temporary
+directory (`tempfile.gettempdir()`), so running the showcase from the repository
+root leaves the repository untouched:
+
+| File | Contents | Change it with |
+|------|----------|----------------|
+| `osiiso_hn_showcase.sqlite3` | The fetched items and users, plus one metric | `--database PATH` |
+| `osiiso_hn_checkpoint.sqlite3` | Which items and users have been fetched | `--checkpoint PATH`, or `--no-checkpoint` to write none |
+
+The report printed at the end shows both paths, and directories that do not exist
+yet are created. The files stay there between runs, which is what lets the second
+run resume; `--reset-checkpoint` forgets the past fetches. Fixture runs and
+`--online` runs share these defaults, so give live runs their own paths to keep
+the two apart.
+
 `python -m examples.run_example` runs the same pipeline against the live API for
-100 items, writing its database and checkpoint to the current directory.
+100 items. It writes `hacker_news.sqlite3` and `hacker_news_checkpoint.sqlite3`
+to the current directory; the repository ignores `*.sqlite3` files.
+
+## How it works
 
 The project uses all three queue backends:
 

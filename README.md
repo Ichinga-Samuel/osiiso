@@ -7,7 +7,7 @@ Structured task queues for Python across `asyncio`, threads, and processes.
   <a href="https://github.com/Ichinga-Samuel/osiiso/actions/workflows/docs.yml"><img alt="Docs" src="https://github.com/Ichinga-Samuel/osiiso/actions/workflows/docs.yml/badge.svg"></a>
   <img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-3776AB?logo=python&logoColor=white">
   <img alt="Typed package" src="https://img.shields.io/badge/typed-py.typed-blue">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg"></a>
+  <a href="https://github.com/Ichinga-Samuel/osiiso/blob/master/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg"></a>
 </p>
 
 `osiiso` gives you one compact queue API for three execution backends:
@@ -25,12 +25,17 @@ It is dependency-free at runtime, typed with `py.typed`, and built around a pred
 - [Choose a queue](#choose-a-queue)
 - [Quick start](#quick-start)
 - [Core concepts](#core-concepts)
+- [Queue examples](#queue-examples)
 - [Task options](#task-options)
 - [Results and errors](#results-and-errors)
+- [Lifecycle and policies](#lifecycle-and-policies)
 - [Examples](#examples)
 - [Documentation](#documentation)
 - [Development](#development)
 - [Community](#community)
+- [Project layout](#project-layout)
+- [Public API](#public-api)
+- [License](#license)
 
 ## Why osiiso
 
@@ -41,7 +46,7 @@ It is dependency-free at runtime, typed with `py.typed`, and built around a pred
 - Built-in rate limiting (`rate=` / `burst=`) across all backends.
 - Delayed and absolute-time scheduling that never blocks a worker.
 - A persistent process pool — subprocesses are reused across tasks, with crash detection and automatic respawn.
-- Graceful shutdown that drains outstanding work, with `must_complete` protection.
+- Graceful shutdown that drains outstanding work, and `must_complete` protection against run timeouts and `fail_first` aborts.
 - Batch workflows with `submit()`, `map()`, and `group()`.
 - Resumable fan-out via `Checkpoint` — a killed run picks up where it left off.
 - Awaitable async handles and blocking sync handles, with `add_done_callback()`.
@@ -58,7 +63,7 @@ It is dependency-free at runtime, typed with `py.typed`, and built around a pred
 pip install osiiso
 ```
 
-With optional `uvloop` support:
+With optional `uvloop` support (Linux and macOS; the extra installs nothing on Windows):
 
 ```bash
 pip install "osiiso[uvloop]"
@@ -193,7 +198,7 @@ Only successes are recorded, so failed and cancelled tasks retry next run.
 
 This is completion tracking keyed by input, **not** a durable task queue — the
 callable is never persisted, and nothing recovers work that was queued but
-never started.  See [Resumable Runs](docs/guides/resumable-runs.md).
+never started.  See [Resumable Runs](https://ichinga-samuel.github.io/osiiso/guides/resumable-runs/).
 
 ### Rate limiting
 
@@ -208,7 +213,7 @@ async with osiiso.AsyncQueue(workers=8, rate=10, burst=3) as q:
 
 ### Bound tasks
 
-Bind a callable to a queue with `@q.task()`.
+Bind a callable to a queue with `@q.task(...)`, or with a bare `@q.task` when it needs no options.
 
 ```python
 async with osiiso.AsyncQueue(workers=4) as q:
@@ -310,8 +315,8 @@ q.submit(fetch, other_url, retries=3, retry_delay=0.5, backoff=2)
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `priority` | `3` | Lower numbers run first. |
-| `must_complete` | `False` | Protects a task during graceful shutdown. |
-| `timeout` | `None` | Per-task timeout in seconds. |
+| `must_complete` | `False` | Protects a task from a run timeout and a `fail_first` abort. |
+| `timeout` | `None` | Per-attempt timeout in seconds. |
 | `retries` | `0` | Retry attempts after the first failure. |
 | `retry_delay` | `0.0` | Delay before the first retry. |
 | `backoff` | `1.0` | Multiplier applied after each retry. |
@@ -326,7 +331,8 @@ q.submit(fetch, other_url, retries=3, retry_delay=0.5, backoff=2)
 
 ## Results and errors
 
-Every `run()` returns a `RunSummary`.
+Every `run()` returns a `RunSummary` of the tasks that finished since the previous `run()` returned
+(`detached` tasks excluded).
 
 ```python
 summary.ok
@@ -349,7 +355,7 @@ Use `strict=True` when failures should raise `ExecutionError` after the run fini
 summary = await q.run(strict=True)
 ```
 
-Each task result is stored as a `TaskResult` with task id, name, status, value, exception, attempts, priority, timing, group id, and cancellation metadata.
+Each task result is stored as a `TaskResult` with task id, name, status, value, exception, attempts, priority, timing, group id, a short outcome message, and your `metadata`.
 
 ## Lifecycle and policies
 
@@ -376,7 +382,8 @@ until space frees (natural backpressure), while `AsyncQueue.submit()` raises
 `QueueFullError`. A sync task or lifecycle hook that re-enters its own full
 queue also raises `QueueFullError` instead of deadlocking its worker.
 
-Hooks give you a simple integration point for logging, metrics, and tracing:
+Hooks give you a simple integration point for logging, metrics, and tracing. They are plain functions
+(a coroutine function is rejected with `TypeError`), and an exception raised inside one is logged, never raised:
 
 ```python
 def completed(result: osiiso.TaskResult) -> None:
@@ -437,11 +444,14 @@ mkdocs build --strict
 
 ## Development
 
-Install the development dependencies:
+Create the project environment with the development and documentation extras:
 
 ```bash
-python -m pip install -e ".[dev]"
+uv sync --extra dev --extra docs
 ```
+
+Without `uv`, run `python -m pip install -e ".[dev,docs]"` inside a virtual environment instead, and drop the
+`uv run` prefix (and its `--extra` flag) from the commands below.
 
 Run tests:
 
@@ -453,6 +463,7 @@ Run Ruff:
 
 ```bash
 uv run ruff check .
+uv run ruff format --check .
 ```
 
 Run the static type check:
@@ -464,7 +475,7 @@ uv run mypy
 Build the package:
 
 ```bash
-python -m build
+uv run python -m build
 ```
 
 Build the docs with the docs extra:
@@ -475,21 +486,23 @@ uv run --extra docs mkdocs build --strict
 
 ## Community
 
-- Read the [contribution guide](CONTRIBUTING.md) before opening larger pull requests.
-- Check the [changelog](CHANGELOG.md) for release history and upcoming changes.
-- Use [support guidance](SUPPORT.md) for questions, bug reports, and feature requests.
-- Report vulnerabilities through the [security policy](SECURITY.md), not public issues.
-- Follow the [code of conduct](CODE_OF_CONDUCT.md) when participating in project spaces.
+- Read the [contribution guide](https://github.com/Ichinga-Samuel/osiiso/blob/master/CONTRIBUTING.md) before opening larger pull requests.
+- Check the [changelog](https://github.com/Ichinga-Samuel/osiiso/blob/master/CHANGELOG.md) for release history and upcoming changes.
+- Use [support guidance](https://github.com/Ichinga-Samuel/osiiso/blob/master/SUPPORT.md) for questions, bug reports, and feature requests.
+- Report vulnerabilities through the [security policy](https://github.com/Ichinga-Samuel/osiiso/blob/master/SECURITY.md), not public issues.
+- Follow the [code of conduct](https://github.com/Ichinga-Samuel/osiiso/blob/master/CODE_OF_CONDUCT.md) when participating in project spaces.
 
 ## Project layout
 
 ```text
 .
 |-- src/osiiso/                  # Library source
-|-- tests/                       # Unit tests for async, thread, process, and options behavior
+|-- tests/                       # Tests for every queue, handles, groups, options, results, checkpoints, and the examples
 |-- docs/                        # MkDocs documentation
 |-- examples/feature_gallery.py  # Compact API showcase
 |-- examples/hackernews_showcase # Complete multi-backend example project
+|-- examples/run_example.py      # The same pipeline against the live API, resumable
+|-- .github/                     # CI, docs, and release workflows; issue and PR templates
 |-- pyproject.toml               # Package metadata and tool configuration
 `-- mkdocs.yml                   # Documentation site configuration
 ```
@@ -499,28 +512,32 @@ uv run --extra docs mkdocs build --strict
 ```python
 from osiiso import (
     AsyncQueue,
+    SharedQueue,
     ThreadQueue,
     ProcessQueue,
-    TaskOptions,
     TaskHandle,
     SyncTaskHandle,
     TaskGroup,
     SyncTaskGroup,
+    as_completed,
+    iter_completed,
+    TaskOptions,
     TaskResult,
     RunSummary,
-    ExecutionError,
+    Checkpoint,
+    OsiisoError,
     ClosedError,
     QueueFullError,
-    OsiisoError,
+    ExecutionError,
     run,
     amap,
     tmap,
     pmap,
-    as_completed,
-    iter_completed,
 )
 ```
 
+These 22 names are `osiiso.__all__`. From 1.2.0, `osiiso.__version__` holds the installed version.
+
 ## License
 
-`osiiso` is released under the [MIT License](LICENSE).
+`osiiso` is released under the [MIT License](https://github.com/Ichinga-Samuel/osiiso/blob/master/LICENSE).

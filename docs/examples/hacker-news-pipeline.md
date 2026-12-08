@@ -1,7 +1,7 @@
 # Hacker News Pipeline
 
 The `examples/hackernews_showcase` project demonstrates a complete multi-backend
-pipeline using all three osiiso queue types. It fetches Hacker News data,
+pipeline using all three osiiso backends. It fetches Hacker News data,
 persists it to SQLite, and runs CPU-bound analytics.
 
 Every code excerpt on this page is included straight from the example's source,
@@ -37,6 +37,9 @@ uv run python -m examples.hackernews_showcase --limit 6    # items restored: 6/6
 uv run python -m examples.hackernews_showcase --reset-checkpoint
 uv run python -m examples.hackernews_showcase --no-checkpoint
 ```
+
+By default the showcase keeps its database and its checkpoint in the system
+temporary directory; `--database` and `--checkpoint` name other paths.
 
 ---
 
@@ -76,7 +79,7 @@ so a re-run only requests what is missing:
 ```
 
 The user round uses the heterogeneous `group([(fn, *args), ...])` form, which
-needs an explicit namespace:
+needs an explicit namespace (or group id):
 
 ```python
 --8<-- "examples/hackernews_showcase/workflows.py:users"
@@ -162,8 +165,9 @@ never executed during this run.
 
 The async stage submits three rounds to the same queue and calls `run()` after
 each. Nothing needs resetting in between: every `run()` returns a summary of the
-work done during that run only. Reach for `reset()` only to reuse a queue after
-`shutdown()`, or on a different event loop.
+work finished since the previous `run()` returned. Reach for `reset()` only to
+reuse a queue after `shutdown()`; a queue can even be driven by successive event
+loops without it.
 
 ### Protected Writes
 

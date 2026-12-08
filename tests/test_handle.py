@@ -190,7 +190,6 @@ class TestTaskHandle:
         h._mark_finished(_succeeded_result())
         assert h.exception() is None
 
-    @pytest.mark.asyncio
     async def test_wait_blocks_until_finished(self):
         """wait() blocks until _mark_finished is called from another task."""
         h = _make_async_handle()
@@ -204,7 +203,6 @@ class TestTaskHandle:
         r = await h.wait()
         assert r is result
 
-    @pytest.mark.asyncio
     async def test_wait_returns_immediately_if_done(self):
         """wait() returns immediately if the handle is already finished."""
         h = _make_async_handle()
@@ -253,7 +251,6 @@ class TestTaskHandle:
         assert h.result() is r1  # first result wins
         assert h.status == "succeeded"
 
-    @pytest.mark.asyncio
     async def test_mark_finished_resolves_all_waiters(self):
         """_mark_finished resolves every pending waiter future."""
         h = _make_async_handle()

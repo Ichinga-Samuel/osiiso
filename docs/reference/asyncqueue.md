@@ -38,11 +38,13 @@ AsyncQueue(
 | `on_timeout` | `str` | `"complete"` | On run timeout, `"complete"` protects must-complete tasks; `"cancel"` stops all |
 | `rate` | `float \| None` | `None` | Max task attempts per second across all workers |
 | `burst` | `int` | `1` | With `rate`, attempts that may start back-to-back after idle |
-| `on_start` | `callable` | `None` | Callback `(handle) -> None` before task execution |
+| `on_start` | `callable` | `None` | Callback `(handle) -> None` before each attempt |
 | `on_complete` | `callable` | `None` | Callback `(result) -> None` after task completion |
 | `on_retry` | `callable` | `None` | Callback `(handle, exc) -> None` before retry |
 
-**Raises:** `ValueError` if `size < 0`, `workers <= 0`, `timeout <= 0`, `rate <= 0`, or `burst < 1`.
+**Raises:** `ValueError` if `size < 0`, `workers <= 0`, `timeout <= 0`, `rate <= 0`, or `burst < 1`, or for an unknown
+`mode`, `fail_policy`, or `on_timeout`; `TypeError` for an argument of the wrong type, including a hook that is a
+coroutine function (hooks are called, not awaited).
 
 ---
 
@@ -59,7 +61,15 @@ Submit a single task. Returns a [`TaskHandle`](handles.md#taskhandle).
 **Raises:** [`ClosedError`](exceptions.md#closederror) if the queue is not
 accepting tasks; [`QueueFullError`](exceptions.md#queuefullerror) if a bounded
 queue (`size > 0`) is full; `ValueError` if a bare awaitable is submitted with
-positional arguments or `retries > 0` (a spent coroutine cannot be re-awaited).
+positional arguments or `retries > 0` (a spent coroutine cannot be re-awaited);
+`TypeError` if `fn` is neither callable nor awaitable, if `opts` is not a
+`TaskOptions`, or for an unknown option name; `RuntimeError` if called from a
+thread other than the one running the queue's event loop, which includes a
+sync task submitting to its own queue (use [`SharedQueue`](sharedqueue.md) to
+submit from other threads).
+
+Each task runs in a copy of the submitter's `contextvars` context, as a task
+created by `asyncio.create_task()` would.
 
 A plain (sync) callable runs on the event loop's **default executor** through
 `asyncio.to_thread`, which the rest of your application shares. A per-task
@@ -82,16 +92,22 @@ Pass a [`Checkpoint`](checkpoint.md) as `checkpoint=` to skip elements that
 already completed in an earlier run; `key=` and `namespace=` control how those
 elements are identified.
 
+`map()` and `group()` check what they submit before admitting it, and if
+admission still fails part-way, the tasks already admitted are cancelled.
+`map()` reads its iterable as it submits, so on a started queue its first
+tasks may already have finished by then: they stay finished.
+
 ### `group(tasks, iterable=None, *, group_id=None, opts=None, checkpoint=None, key=None, namespace=None, **overrides) -> TaskGroup`
 
 Submit a batch and return a [`TaskGroup`](groups.md#taskgroup).
 
-- `group([(fn, *args), ...])` — heterogeneous tasks (checkpointing this form requires `namespace=`)
+- `group([(fn, *args), ...])` — heterogeneous tasks (checkpointing this form requires `namespace=` or an explicit `group_id=`)
 - `group(fn, iterable)` — homogeneous tasks (like `map()` with a group handle)
 
 ### `task(opts=None, **overrides) -> Callable`
 
-Decorator that binds a function to this queue. See [Bound Tasks](../guides/bound-tasks.md).
+Decorator that binds a function to this queue: `@q.task(retries=3)`, or a bare
+`@q.task` when there are no options. See [Bound Tasks](../guides/bound-tasks.md).
 
 ---
 
@@ -100,13 +116,19 @@ Decorator that binds a function to this queue. See [Bound Tasks](../guides/bound
 ### `await start() -> AsyncQueue`
 
 Bind the event loop and start workers. Called automatically by `run()` and
-`__aenter__`. Safe to call multiple times.
+`__aenter__`. Safe to call multiple times. A queue may be driven by successive
+event loops (two `asyncio.run()` calls, say) without `reset()`: whatever is
+still pending moves to the new loop.
 
 **Raises:** [`ClosedError`](exceptions.md#closederror) if shutdown has completed.
 
 ### `await run(timeout=None, *, strict=False, fail_policy=None) -> RunSummary`
 
-Execute all pending tasks and return a [`RunSummary`](runsummary.md).
+Execute all pending tasks and return a [`RunSummary`](runsummary.md) of every
+task that finished since the previous `run()` returned (or since the queue was
+created, reset, or had its results cleared). Tasks that finished before this
+call, on a queue that was already started, are included; `detached` tasks are
+not.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -115,27 +137,43 @@ Execute all pending tasks and return a [`RunSummary`](runsummary.md).
 | `fail_policy` | `str \| None` | `None` | Override queue fail policy for this run |
 
 **Raises:** `ValueError` for a non-positive `timeout` or unknown `fail_policy`;
-`RuntimeError` if `run()` is already in progress.
+`RuntimeError` if `run()` is already in progress, or if it is called from one
+of the queue's own tasks; [`ExecutionError`](exceptions.md#executionerror) if
+`strict` and any task failed.
 
 ### `await shutdown(*, force=False) -> None`
 
-Stop the queue. `force=True` cancels all work immediately.
+Stop the queue. By default all outstanding work finishes first; `force=True`
+cancels all work immediately.
+
+**Raises:** `RuntimeError` if a shutdown without `force` is requested from one
+of the queue's own tasks, which it would wait for forever. From inside a task
+use `cancel()` or `shutdown(force=True)`.
 
 ### `await join() -> None`
 
 Block until all queued tasks complete. Starts the queue if needed.
 
+**Raises:** `RuntimeError` if called from one of the queue's own tasks.
+
 ### `reset() -> None`
 
-Clear results, handles, and internal state for reuse. Cannot be called during `run()`.
+Restore a finished or shut-down queue for reuse: cancels anything still pending
+and clears accumulated results.
+
+**Raises:** `RuntimeError` during `run()` or `shutdown()`, or while workers
+are alive (call `shutdown()` first).
 
 ### `clear_results() -> None`
 
 Discard accumulated [`TaskResult`](taskresult.md) objects to free memory.
 
-### `cancel() -> asyncio.Task | None`
+### `cancel() -> asyncio.Task | concurrent.futures.Future | None`
 
-Request immediate cancellation from any thread. Thread-safe.
+Force-shutdown the queue from any thread; safe to call from inside a task.
+Returns the scheduled shutdown (an `asyncio.Task` on the loop's thread, a
+`concurrent.futures.Future` from any other), or `None` if the queue never
+started.
 
 ---
 

@@ -13,7 +13,7 @@ Open a bug report with:
 - `osiiso` version or commit.
 - Python version.
 - Operating system.
-- Queue backend: `AsyncQueue`, `ThreadQueue`, or `ProcessQueue`.
+- Queue backend: `AsyncQueue`, `SharedQueue`, `ThreadQueue`, or `ProcessQueue`.
 - Minimal reproduction.
 - Expected and actual behavior.
 

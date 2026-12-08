@@ -11,7 +11,8 @@ body:
     id: version
     attributes:
       label: osiiso version or commit
-      placeholder: "1.0.0 or commit hash"
+      description: 'The output of: python -c "import osiiso; print(osiiso.__version__)"'
+      placeholder: "1.2.0 or commit hash"
     validations:
       required: true
   - type: input
@@ -34,6 +35,7 @@ body:
       label: Queue backend
       options:
         - AsyncQueue
+        - SharedQueue
         - ThreadQueue
         - ProcessQueue
         - Multiple backends

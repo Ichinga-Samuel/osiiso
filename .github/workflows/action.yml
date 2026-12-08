@@ -7,6 +7,13 @@ on:
       - dev
       - master
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -19,6 +26,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e .[dev]
@@ -45,12 +54,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e .[dev]
 
       - name: Run tests
         run: coverage run -m pytest
+
+      # Every process (the pytest process and each ProcessQueue worker) writes its own data file.
+      - name: Combine coverage data
+        run: coverage combine
 
       - name: Report coverage
         run: coverage report
@@ -66,6 +81,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install docs dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e .[docs]
@@ -85,9 +102,25 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install build dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e .[dev]
+        run: python -m pip install --upgrade pip build
 
       - name: Build distribution
         run: python -m build
+
+      - name: Check distribution metadata
+        run: python -m pip install twine && twine check --strict dist/*
+
+      - name: Install the built wheel into a fresh virtual environment
+        run: |
+          python -m venv .wheel-venv
+          .wheel-venv/bin/python -m pip install dist/*.whl
+
+      # Import from outside the checkout so only the installed wheel can satisfy the import.
+      - name: Import the installed wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$GITHUB_WORKSPACE/.wheel-venv/bin/python" -c "import osiiso; print(osiiso.__all__)"

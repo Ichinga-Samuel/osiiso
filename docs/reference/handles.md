@@ -20,22 +20,26 @@ Returned by [`AsyncQueue.submit()`](asyncqueue.md). **Awaitable** — use
 |--------|---------|-------------|
 | `await handle` | `TaskResult` | Await until the task finishes |
 | `await wait()` | `TaskResult` | Same as `await handle`; safe for concurrent callers |
-| `result()` | `TaskResult` | Get result immediately; raises `InvalidStateError` if pending |
-| `value()` | `Any` | Get return value; re-raises exception on failure, `CancelledError` on cancel |
+| `result()` | `TaskResult` | Get result immediately; raises `asyncio.InvalidStateError` if pending |
+| `value()` | `Any` | Get return value; re-raises exception on failure, `asyncio.CancelledError` on cancel |
 | `cancel()` | `bool` | Request cancellation; `False` if already done |
 | `done()` | `bool` | `True` if task has a final result |
 | `cancelled()` | `bool` | `True` if status is `"cancelled"` |
 | `exception()` | `BaseException \| None` | The exception, or `None`; raises if pending |
 | `add_done_callback(fn)` | `None` | Call `fn(handle)` when the task finishes (immediately if already done) |
 
+`add_done_callback()` takes a plain function: a coroutine function raises
+`TypeError`, because a callback is called, not awaited. An exception raised by
+a callback is logged, never raised.
+
 ### Properties
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `task_id` | `str` | UUID hex identifier |
+| `task_id` | `str` | Unique hex identifier |
 | `name` | `str` | Human-readable name |
-| `priority` | `int` | Scheduling priority |
-| `must_complete` | `bool` | Protected from shutdown cancellation |
+| `priority` | `int \| float` | Scheduling priority |
+| `must_complete` | `bool` | Protected from run timeouts and `fail_first` aborts |
 | `created_at` | `float` | `perf_counter` submission timestamp |
 | `group_id` | `str \| None` | Group identifier |
 | `detached` | `bool` | Excluded from `run()` aggregation |
@@ -70,12 +74,12 @@ thread.
 |--------|---------|-------------|
 | `wait(timeout=None)` | `TaskResult` | Block until done; raises `TimeoutError` on expiry |
 | `result()` | `TaskResult` | Get result immediately; raises `RuntimeError` if pending |
-| `value()` | `Any` | Get return value; re-raises exception or `CancelledError` |
+| `value()` | `Any` | Get return value; re-raises exception on failure, `concurrent.futures.CancelledError` on cancel |
 | `cancel()` | `bool` | Request cancellation; `False` if already done |
 | `done()` | `bool` | `True` if task has a final result |
 | `cancelled()` | `bool` | `True` if status is `"cancelled"` |
 | `exception()` | `BaseException \| None` | The exception, or `None`; raises if pending |
-| `add_done_callback(fn)` | `None` | Call `fn(handle)` when the task finishes (immediately if already done) |
+| `add_done_callback(fn)` | `None` | Call `fn(handle)` when the task finishes (immediately if already done); same rules as on `TaskHandle` |
 
 ### Properties
 

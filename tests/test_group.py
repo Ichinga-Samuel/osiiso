@@ -97,7 +97,6 @@ class TestTaskGroup:
         group = TaskGroup("g1", [h1, h2])
         assert group.cancel() == 0
 
-    @pytest.mark.asyncio
     async def test_wait_returns_run_summary(self):
         """wait() returns a RunSummary aggregating all handle results."""
         h1 = _async_handle(task_id="a1")
@@ -115,7 +114,6 @@ class TestTaskGroup:
         assert summary.timed_out is False
         assert len(summary.results) == 2
 
-    @pytest.mark.asyncio
     async def test_wait_mixed_statuses(self):
         """wait() correctly counts mixed succeeded/failed/cancelled statuses."""
         h1 = _async_handle(task_id="a1")
@@ -132,7 +130,6 @@ class TestTaskGroup:
         assert summary.failed == 1
         assert summary.cancelled == 1
 
-    @pytest.mark.asyncio
     async def test_values_returns_values_on_all_success(self):
         """values() returns a tuple of return values when all tasks succeed."""
         h1 = _async_handle(task_id="a1")
@@ -144,7 +141,6 @@ class TestTaskGroup:
         vals = await group.values()
         assert vals == ("alpha", "beta")
 
-    @pytest.mark.asyncio
     async def test_values_raises_on_failure(self):
         """values() raises ExecutionError when any task failed."""
         h1 = _async_handle(task_id="a1")
@@ -158,7 +154,6 @@ class TestTaskGroup:
         assert len(exc_info.value.results) == 1
         assert exc_info.value.results[0].task_id == "a2"
 
-    @pytest.mark.asyncio
     async def test_wait_blocks_until_all_finished(self):
         """wait() blocks until all handles have been marked finished."""
         h1 = _async_handle(task_id="a1")

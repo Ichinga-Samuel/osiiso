@@ -14,10 +14,11 @@ skips the work that already finished:
             q.run()
         pages = grp.values()      # still lines up 1:1 with *urls*
 
-This is deliberately **not** a durable task queue.  Nothing about the callable
-is persisted — only a key derived from each input and, by default, the value
-the task returned.  Tasks that fail or are cancelled are never recorded, so
-they run again on the next pass.
+This is deliberately **not** a durable task queue.  The callable itself is
+never persisted — only a key derived from each input, by default the value the
+task returned, and which callable recorded it (its name, plus a digest of its
+configuration).  Tasks that fail or are cancelled are never recorded, so they
+run again on the next pass.
 
 Storage is a single SQLite file opened in WAL mode with
 ``synchronous=NORMAL``: completions survive a process crash (the failure this
@@ -27,25 +28,44 @@ is built for) without paying an fsync per task.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from logging import getLogger
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 
 logger = getLogger("osiiso")
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS completions (
+# One row per completion and per callable that recorded it ("origin": its code and configuration, or "" when
+# unknown), so callables configured differently keep their results side by side.  An ordinary rowid table: stored
+# values can be large, and keeping them out of the primary-key index keeps lookups, counts, and misses fast.
+_TABLE = """
+CREATE TABLE IF NOT EXISTS {name} (
     namespace   TEXT NOT NULL,
     key         TEXT NOT NULL,
+    origin      TEXT NOT NULL DEFAULT '',
     value       BLOB,
     encoding    TEXT NOT NULL,
     name        TEXT,
     recorded_at REAL NOT NULL,
-    PRIMARY KEY (namespace, key)
-) WITHOUT ROWID;
+    PRIMARY KEY (namespace, key, origin)
+)
 """
+_LAYOUT = 2  # PRAGMA user_version of a store laid out as above.
+
+# The layouts a store may have, newest first.
+_KEYED = 2  # One row per (namespace, key, origin).
+_ORIGIN = 1  # One row per (namespace, key), noting its origin: a store this version could not migrate (read-only).
+_PLAIN = 0  # One row per (namespace, key), origin unknown: a 1.1 store that could not be migrated.
+
+# The origin noted for a result recorded under a namespace the caller chose (namespace=, or a group's): any
+# configuration that names that namespace shares it, but a callable whose namespace was defaulted from its name does
+# not take it for its own.
+_EXPLICIT = "*"
+
+# How long opening a store keeps retrying while another process holds it locked.
+_OPEN_PATIENCE = 5.0
 
 # SQLite caps host parameters per statement; batch lookups well under the limit.
 _CHUNK = 500
@@ -134,26 +154,120 @@ class Checkpoint:
         cp.close()
     """
 
-    __slots__ = ("path", "store_values", "_encode", "_decode", "_db", "_lock", "_closed")
+    __slots__ = ("path", "store_values", "_encode", "_decode", "_db", "_lock", "_closed", "_unrecorded", "_layout", "_warned")
 
-    def __init__(self, path: str = ":memory:", *, store_values: bool = True, encoder: Any = None, decoder: Any = None) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str] = ":memory:",
+        *,
+        store_values: bool = True,
+        encoder: Callable[[Any], str | bytes] | None = None,
+        decoder: Callable[[Any], Any] | None = None,
+    ) -> None:
         """Open (creating if needed) the store at *path*; see the class docstring."""
         import sqlite3  # Imported lazily so the package still imports without it.
 
-        self.path = str(path)
+        self.path = os.fsdecode(path)
         self.store_values = store_values
         self._encode = encoder or _default_encode
         self._decode = decoder or json.loads
         self._lock = threading.Lock()
         self._closed = False
-        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._unrecorded = 0
+        self._layout = _PLAIN
+        self._warned: set[tuple[str, str | None, str]] = set()
         try:
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=NORMAL")
-            self._db.executescript(_SCHEMA)
+            self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        except sqlite3.OperationalError as exc:
+            raise sqlite3.OperationalError(f"cannot open the checkpoint file {self.path!r} ({exc}): does its directory exist?") from exc
+        try:
+            deadline = time.monotonic() + _OPEN_PATIENCE
+            while True:
+                try:
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                    self._db.execute("PRAGMA synchronous=NORMAL")
+                    self._db.execute(_TABLE.format(name="completions"))
+                    self._layout = self._upgrade()
+                    break
+                except sqlite3.OperationalError as exc:
+                    # Processes opening a file together race for the lock that switching to WAL (or upgrading) needs.
+                    if "locked" not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
         except BaseException:
             self._db.close()
             raise
+
+    def _layout_of(self) -> int:
+        """Which layout the table has (see ``_KEYED``)."""
+        columns = {row[1]: row[5] for row in self._db.execute("PRAGMA table_info(completions)")}  # name -> position in the key
+        if columns.get("origin"):
+            return _KEYED
+        return _ORIGIN if "origin" in columns else _PLAIN
+
+    def _upgrade(self) -> int:
+        """Bring a store written by an earlier version to the current layout, in one transaction; returns the layout.
+
+        A store that cannot be changed (read-only media) keeps its layout and
+        works as before: one row per input, so differently configured callables
+        do not keep their results side by side there.
+        """
+        import sqlite3
+
+        layout = self._layout_of()
+        if layout == _KEYED:
+            if self._db.execute("PRAGMA user_version").fetchone()[0] != _LAYOUT:
+                try:
+                    self._db.execute(f"PRAGMA user_version = {_LAYOUT}")
+                except sqlite3.OperationalError as exc:
+                    if "locked" in str(exc):
+                        raise
+            return layout
+        try:
+            self._db.execute("BEGIN IMMEDIATE")  # Hold the write lock: another process may be upgrading too.
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc):
+                raise
+            self._kept_layout(exc)
+            return layout  # Read-only: keep the layout.
+        try:
+            layout = self._layout_of()
+            if layout != _KEYED:  # Not upgraded by another process meanwhile.
+                origin = "COALESCE(origin, '')" if layout == _ORIGIN else "''"
+                self._db.execute(_TABLE.format(name="completions_upgrade"))
+                self._db.execute(
+                    "INSERT INTO completions_upgrade (namespace, key, origin, value, encoding, name, recorded_at) "
+                    f"SELECT namespace, key, {origin}, value, encoding, name, recorded_at FROM completions"
+                )
+                self._db.execute("DROP TABLE completions")
+                # A view or trigger someone built on the table names it, and must not stop the rename back to that name.
+                self._db.execute("PRAGMA legacy_alter_table = ON")
+                try:
+                    self._db.execute("ALTER TABLE completions_upgrade RENAME TO completions")
+                finally:
+                    self._db.execute("PRAGMA legacy_alter_table = OFF")
+                self._db.execute(f"PRAGMA user_version = {_LAYOUT}")
+                layout = _KEYED
+            self._db.execute("COMMIT")
+        except BaseException as exc:
+            self._db.execute("ROLLBACK")
+            if isinstance(exc, sqlite3.OperationalError) and "locked" not in str(exc):
+                self._kept_layout(exc)
+                return self._layout_of()  # Read-only after all, or out of room: keep the layout.
+            raise
+        return layout
+
+    def _kept_layout(self, exc: Exception) -> None:
+        """Say that the store keeps the layout of the version that wrote it, as a warning unless it is just read-only."""
+        if "readonly" in str(exc) or "read-only" in str(exc):
+            logger.debug("checkpoint %s: read-only, so used as it is (%s)", self.path, exc)
+            return
+        logger.warning(
+            "checkpoint %s: could not be upgraded (%s), so it keeps one result per input, as 1.1 did: callables that "
+            "share a name but are configured differently share their results there",
+            self.path,
+            exc,
+        )
 
     def __repr__(self) -> str:
         """Return ``Checkpoint('path', entries=N)``, or a closed marker."""
@@ -161,7 +275,7 @@ class Checkpoint:
             return f"Checkpoint({self.path!r}, closed)"
         return f"Checkpoint({self.path!r}, entries={self.count()})"
 
-    def __enter__(self) -> Checkpoint:
+    def __enter__(self) -> Self:
         """Return the store, so ``with Checkpoint(...) as cp:`` reads naturally."""
         return self
 
@@ -194,27 +308,122 @@ class Checkpoint:
             Rows whose value cannot be decoded are omitted (and logged), so the
             task runs again rather than yielding a corrupted value.
         """
+        return self._fetch(namespace, keys, None)
+
+    def _fetch(self, namespace: str, keys: Iterable[str], origin: str | None) -> dict[str, Hit]:
+        """The body of :meth:`lookup`, optionally on behalf of one callable.
+
+        Args:
+            namespace: The namespace to search.
+            keys: Candidate keys.
+            origin: The callable asking (``module.qualname``, plus ``#digest``
+                of its configuration when something configures it), or
+                ``None``.  When given, completions that a *different* callable,
+                or the same one configured differently, or any callable under an
+                explicit namespace, recorded are left out: two callables that
+                share a name, and so a default namespace, must not restore each
+                other's results.  Rows whose origin is unknown (written by 1.1,
+                or by hand with :meth:`record`) still count, as the callable's
+                own do, the later of the two first.  Without *origin* (an
+                explicit namespace, or :meth:`lookup`), every row counts,
+                preferring one whose origin is unknown, then the latest.
+        """
         keys = list(dict.fromkeys(keys))
-        rows: list[tuple[str, Any, str]] = []
+        rows: list[tuple[str, Any, str, str | None, float]] = []
+        column = "NULLIF(origin, '')" if self._layout != _PLAIN else "NULL"
         with self._lock:
             self._ensure_open()
             for start in range(0, len(keys), _CHUNK):
                 chunk = keys[start : start + _CHUNK]
                 holes = ",".join("?" * len(chunk))
                 rows += self._db.execute(
-                    f"SELECT key, value, encoding FROM completions WHERE namespace=? AND key IN ({holes})", (namespace, *chunk)
+                    f"SELECT key, value, encoding, {column}, recorded_at FROM completions WHERE namespace=? AND key IN ({holes})",
+                    (namespace, *chunk),
                 ).fetchall()
 
-        found: dict[str, Hit] = {}
-        for key, blob, encoding in rows:  # Decode outside the lock — it can be slow.
-            if encoding == "none":
-                found[key] = Hit(None, False)
+        # Each key may have several rows, one per callable that recorded it: the ones this callable may use, best first.
+        chosen: dict[str, list[tuple[int, float, Any, str]]] = {}
+        others: dict[str, list[str]] = {}
+        for key, blob, encoding, recorded_by, recorded_at in rows:
+            if recorded_by is None:
+                # Origin unknown (written by 1.1, or by hand with record()): anyone may use it.  To a callable it is as
+                # good as its own, so the later of the two wins: a result recorded by hand overrides.
+                rank = 2 if origin is not None else 1
+            elif origin is None or recorded_by == origin:
+                rank = 2 if origin is not None else 0  # Its own (or, asked by nobody in particular, anyone's).
+            else:
+                others.setdefault(key, []).append(recorded_by)
                 continue
-            try:
-                found[key] = Hit(self._decode(blob), True)
-            except Exception:
-                logger.warning("checkpoint: could not decode stored value for %s/%s — it will run again", namespace, key)
+            chosen.setdefault(key, []).append((rank, recorded_at, blob, encoding))
+        code = None if origin is None else origin.partition("#")[0]
+        strangers: set[str] = set()
+        skipped = reconfigured = shared = 0
+        for key, recorders in others.items():
+            if key in chosen:
+                continue
+            codes = {recorded_by.partition("#")[0] for recorded_by in recorders}
+            if code in codes:
+                reconfigured += 1
+            elif codes == {_EXPLICIT}:
+                shared += 1
+            else:
+                skipped += 1
+                strangers.update(codes - {_EXPLICIT})
+
+        found: dict[str, Hit] = {}
+        for key, candidates in chosen.items():  # Decode outside the lock — it can be slow.
+            # The best row that can be handed back: one that cannot (no value, or a value that no longer decodes) gives
+            # way to the next, so it never stands in the way of a usable result.
+            for _, _, blob, encoding in sorted(candidates, key=lambda row: (row[0], row[1]), reverse=True):
+                if encoding == "none":
+                    # Recorded without its value. A store that keeps values has nothing to hand back from it.
+                    if not self.store_values:
+                        found[key] = Hit(None, False)
+                        break
+                    continue
+                try:
+                    found[key] = Hit(self._decode(blob), True)
+                    break
+                except Exception:
+                    logger.warning("checkpoint: could not decode a stored value for %s/%s — it is passed over", namespace, key)
+        if skipped:
+            self._warn(
+                (namespace, code, "another callable"),
+                "checkpoint: %d result(s) in namespace %r were recorded by %s, not by %s — they will run again; "
+                "pass namespace= to keep two callables that share a name apart, or to keep results across a rename",
+                skipped,
+                namespace,
+                ", ".join(sorted(strangers)),
+                code,
+            )
+        if reconfigured:
+            self._warn(
+                (namespace, code, "configured differently"),
+                "checkpoint: %d result(s) in namespace %r were recorded by %s configured differently (another object, "
+                "closure, or partial of it) — they will run again; pass namespace= to give each configuration results "
+                "of its own, or one shared namespace= if the difference does not matter",
+                reconfigured,
+                namespace,
+                code,
+            )
+        if shared:
+            self._warn(
+                (namespace, code, "explicit namespace"),
+                "checkpoint: %d result(s) in namespace %r were recorded under an explicit namespace=, not by %s as "
+                "it is configured now — they will run again; pass namespace=%r to use them",
+                shared,
+                namespace,
+                code,
+                namespace,
+            )
         return found
+
+    def _warn(self, topic: tuple[str, str | None, str], message: str, *args: Any) -> None:
+        """Log *message* as a warning the first time *topic* comes up in this store, and at debug level after that."""
+        with self._lock:
+            first = topic not in self._warned
+            self._warned.add(topic)
+        (logger.warning if first else logger.debug)(message, *args)
 
     def record(self, namespace: str, key: str, value: Any = None, *, name: str | None = None) -> bool:
         """Record *key* as completed under *namespace*.
@@ -233,6 +442,10 @@ class Checkpoint:
         Raises:
             RuntimeError: If the store has been closed.
         """
+        return self._store(namespace, key, value, name, None)
+
+    def _store(self, namespace: str, key: str, value: Any, name: str | None, origin: str | None) -> bool:
+        """The body of :meth:`record`, noting which callable (``module.qualname``) produced the value, if known."""
         if self.store_values:
             try:
                 blob: Any = self._encode(value)
@@ -251,10 +464,24 @@ class Checkpoint:
 
         with self._lock:
             self._ensure_open()
-            self._db.execute(
-                "INSERT OR REPLACE INTO completions (namespace, key, value, encoding, name, recorded_at) VALUES (?,?,?,?,?,?)",
-                (namespace, key, blob, encoding, name, time.time()),
-            )
+            row = (namespace, key, blob, encoding, name, time.time())
+            if self._layout == _KEYED:
+                # Replaces only this callable's own row: other configurations keep theirs.
+                self._db.execute(
+                    "INSERT OR REPLACE INTO completions (namespace, key, value, encoding, name, recorded_at, origin) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (*row, origin or ""),
+                )
+            elif self._layout == _ORIGIN:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO completions (namespace, key, value, encoding, name, recorded_at, origin) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (*row, origin),
+                )
+            else:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO completions (namespace, key, value, encoding, name, recorded_at) VALUES (?,?,?,?,?,?)", row
+                )
         return True
 
     def count(self, namespace: str | None = None) -> int:
@@ -308,13 +535,57 @@ class Checkpoint:
         if self._closed:
             raise RuntimeError("checkpoint is closed — close it after the queue has finished, not before")
 
-    def _watch(self, handle: Any, namespace: str, key: str) -> None:
+    def _lookup_for(self, origin: str | None, namespace: str, keys: Iterable[str]) -> dict[str, Hit]:
+        """Look *keys* up on behalf of the callable *origin* (``module.qualname``), or of nobody in particular.
+
+        A subclass that overrides :meth:`lookup` gets its own method called,
+        exactly as in 1.1; telling callables that share a name apart is a
+        feature of the built-in store.
+        """
+        if type(self).lookup is not Checkpoint.lookup:
+            return self.lookup(namespace, keys)
+        return self._fetch(namespace, keys, origin)
+
+    def _watch(self, handle: Any, namespace: str, key: str, origin: str | None = None) -> None:
         """Record *key* once *handle* succeeds; failures and cancellations are left unrecorded."""
+        overridden = type(self).record is not Checkpoint.record  # Then the subclass's own record() is called, as in 1.1.
+        recorded_by = _EXPLICIT if origin is None else origin  # No origin: the caller chose the namespace.
 
         def _on_done(h: Any) -> None:
             """Completion callback: persist the key only on success."""
             if h.status != "succeeded":
                 return
-            self.record(namespace, key, h.result().value, name=h.name)
+            try:
+                value = h.result().value
+                if overridden:
+                    self.record(namespace, key, value, name=h.name)
+                else:
+                    self._store(namespace, key, value, h.name, recorded_by)
+            except Exception as exc:
+                self._lost(exc)
 
         handle.add_done_callback(_on_done)
+
+    def _lost(self, exc: Exception) -> None:
+        """Report a completion that could not be written, without a traceback per task.
+
+        The first failure is logged with its reason; after that only every
+        tenfold count is, so a store that was closed too early or is not
+        writable does not bury the log.
+        """
+        try:
+            with self._lock:
+                self._unrecorded += 1
+                lost = self._unrecorded
+        except AttributeError:  # A subclass that never ran Checkpoint.__init__ (a store of its own).
+            lost = 1
+        where = getattr(self, "path", type(self).__name__)
+        if lost == 1:
+            logger.error(
+                "checkpoint %s: a completion could not be recorded (%s: %s) — that input will run again next time",
+                where,
+                type(exc).__name__,
+                exc,
+            )
+        elif lost in (10, 100, 1_000, 10_000, 100_000, 1_000_000):
+            logger.error("checkpoint %s: %d completions could not be recorded so far", where, lost)

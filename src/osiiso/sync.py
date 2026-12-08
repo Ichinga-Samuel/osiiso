@@ -15,10 +15,22 @@ import time
 from collections.abc import Callable
 from typing import Any, Self
 
-from .core import FailPolicy, QueueMode, TimeoutPolicy, _auto_limit, _check_run_args, _emit, _QueueBase, _stop_task, _Task, logger
+from .core import (
+    FailPolicy,
+    QueueMode,
+    TimeoutPolicy,
+    _auto_limit,
+    _check_run_args,
+    _describe,
+    _emit,
+    _QueueBase,
+    _stop_task,
+    _Task,
+    logger,
+)
 from .exceptions import ClosedError, QueueFullError
 from .group import SyncTaskGroup
-from .handle import SyncTaskHandle
+from .handle import _SLICE, SyncTaskHandle, _wait_event, _wait_for
 from .options import TaskOptions
 from .result import RunSummary, TaskResult, make_result
 
@@ -47,9 +59,10 @@ class _Ctl:
         wake = self.wake
         if wake is not None:
             wake.set()
-        slot = self.slot
-        if slot is not None:
-            slot.terminate()
+        target = self.slot
+        if target is not None:
+            slot, attempt = target
+            slot.terminate(attempt)
 
 
 class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
@@ -98,6 +111,8 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         self._lock = threading.RLock()
         self._done_cond = threading.Condition(self._lock)
         self._timer_cond = threading.Condition(self._lock)
+        self._workers_cond = threading.Condition(self._lock)
+        self._stoppers: set[threading.Thread] = set()  # Threads currently inside _stop_workers.
         self._threads: dict[int, threading.Thread] = {}
         self._active: dict[str, tuple[_Ctl, _Task]] = {}
         self._later: list[tuple[float, int, _Task]] = []
@@ -144,6 +159,10 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             ~osiiso.ClosedError: If the queue has been shut down.
         """
         with self._lock:
+            if not self._inside():
+                # A stop still in flight would take down the very workers this call is about to rely on: let it finish.
+                while self._stopping and not self._closed:
+                    self._workers_cond.wait(_SLICE)
             if self._closed:
                 raise ClosedError("queue has been shut down")
             self._halt = False
@@ -153,7 +172,12 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         return self
 
     def join(self) -> None:
-        """Block until every outstanding task has finished (starts the queue if needed)."""
+        """Block until every outstanding task has finished (starts the queue if needed).
+
+        Raises:
+            RuntimeError: If called from one of the queue's own tasks, hooks, or callbacks, which it would wait for forever.
+        """
+        self._refuse_inside("join()")
         if not self._started:
             self.start()
         self._await_idle(None)
@@ -167,19 +191,22 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             fail_policy: Override the queue fail policy for this run only.
 
         Returns:
-            A summary of the tasks completed during this run (detached tasks excluded).
+            A summary of every task that finished since the previous ``run()``
+            returned — including any that finished before this call, on a queue
+            that was already started (detached tasks excluded).
 
         Raises:
             ValueError: If *timeout* or *fail_policy* is invalid.
-            RuntimeError: If ``run()`` is already in progress.
+            RuntimeError: If ``run()`` is already in progress, or is called from
+                one of the queue's own tasks, hooks, or callbacks.
             ~osiiso.ExecutionError: If *strict* and any task failed.
         """
         _check_run_args(timeout, fail_policy)
+        self._refuse_inside("run()")
         with self._lock:
             if self._running:
                 raise RuntimeError("run() is already in progress")
             self._running = True
-            idx = len(self._results)
         run_start = time.perf_counter()
         saved_fp = self._fail_policy
         if fail_policy is not None:
@@ -190,7 +217,7 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             if self._mode == "finite":
                 finished = self._await_idle(effective)
             else:
-                finished = self._shutdown_ev.wait(effective)
+                finished = _wait_event(self._shutdown_ev, effective)
             if not finished:
                 self._timed_out = True
                 self._abort(kill=self._on_timeout == "cancel")
@@ -199,7 +226,8 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
                 self._stop_workers()
         finally:
             with self._lock:
-                window = [r for r in self._results[idx:] if not r.detached]
+                window = [r for r in self._results[self._mark :] if not r.detached]
+                self._mark = len(self._results)
                 timed_out = self._timed_out
                 self._timed_out = False
                 self._halt = False
@@ -218,30 +246,45 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             force: ``True`` cancels everything (including ``must_complete``
                 tasks) immediately; ``False`` (default) finishes all
                 outstanding work first.
+
+        Raises:
+            RuntimeError: If a graceful shutdown is requested from one of the
+                queue's own tasks, hooks, or callbacks, which it would wait for
+                forever.  From inside use :meth:`cancel` or ``shutdown(force=True)``.
         """
         with self._lock:
-            if self._closed:
-                self._shutdown_ev.set()
-                return
-        if force:
-            with self._lock:
-                self._accepting = False
-            self._abort(kill=True)
-        else:
-            with self._lock:
-                need_start = self._outstanding > 0 and not self._started
-            if need_start:
-                self.start()
-            with self._lock:
-                self._accepting = False
-            self._await_idle(None)
-            with self._lock:
-                self._halt = True
-        self._stop_workers()
+            closed = self._closed
+        if closed:
+            self._shutdown_ev.set()
+            self._settle()
+            return
+        if not force:
+            self._refuse_inside("shutdown()")
         with self._lock:
-            self._closed = True
-            self._timer_cond.notify_all()
-            self._done_cond.notify_all()
+            self._shutting_down += 1  # reset() must not reopen the queue under this call.
+        try:
+            if force:
+                with self._lock:
+                    self._accepting = False
+                self._abort(kill=True)
+            else:
+                with self._lock:
+                    need_start = self._outstanding > 0 and not self._started
+                if need_start:
+                    self.start()
+                with self._lock:
+                    self._accepting = False
+                self._await_idle(None)
+                with self._lock:
+                    self._halt = True
+            self._stop_workers()
+            with self._lock:
+                self._closed = True
+                self._timer_cond.notify_all()
+                self._done_cond.notify_all()
+        finally:
+            with self._lock:
+                self._shutting_down -= 1
         self._shutdown_ev.set()
 
     def __enter__(self) -> Self:
@@ -271,11 +314,17 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         Cancels anything still pending and clears accumulated results.
 
         Raises:
-            RuntimeError: If called during ``run()`` or while workers are alive.
+            RuntimeError: If called during ``run()`` or ``shutdown()``, while
+                workers are alive, or from one of the queue's own tasks, hooks,
+                or callbacks.
         """
+        self._refuse_inside("reset()")
+        self._settle()
         with self._lock:
             if self._running:
                 raise RuntimeError("cannot reset during run()")
+            if self._shutting_down:
+                raise RuntimeError("cannot reset while shutdown() is in progress")
             if self._threads:
                 raise RuntimeError("cannot reset while workers are running — call shutdown() first")
         self._abort(kill=True)
@@ -294,12 +343,29 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         """``True`` on one of this queue's worker or execution threads."""
         return getattr(self._local, "inside", False)
 
-    def _validate_fn(self, fn: Any) -> None:
-        """Reject unsupported callables at submission time (subclass hook).
+    def _refuse_inside(self, what: str) -> None:
+        """Refuse a call that would wait for the very task, hook, or callback making it.
 
         Raises:
-            TypeError: If the subclass cannot run *fn*.
+            RuntimeError: If called from one of this queue's own threads, or
+                from a thread that is publishing one of its results right now.
         """
+        publishing: int = getattr(self._local, "publishing", 0)
+        if self._inside() or publishing > 0:
+            raise RuntimeError(
+                f"{what} was called from one of the queue's own tasks, hooks, or callbacks and would wait for it forever; "
+                "to stop the queue from inside use cancel() or shutdown(force=True)"
+            )
+
+    def _room(self) -> int | None:
+        """Free slots for a batch fed from one of the queue's own threads, which cannot block for capacity.
+
+        Any other caller blocks instead, so it gets ``None``.
+        """
+        if self._size and self._inside():
+            with self._lock:
+                return max(0, self._size - self._outstanding)
+        return None
 
     def _worker_ctx(self, wid: int) -> Any:
         """Create per-worker state (an execution thread, a process slot); a failure aborts the queue.
@@ -336,7 +402,7 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         """
         raise NotImplementedError
 
-    def _enqueue(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> SyncTaskHandle:
+    def _push(self, fn: Any, args: tuple[Any, ...], opts: TaskOptions) -> SyncTaskHandle:
         """Admit one task, then either schedule it for later or make it ready to run.
 
         On a bounded queue this blocks until the backlog drops below ``size``.
@@ -347,16 +413,14 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         Raises:
             ~osiiso.ClosedError: If the queue is not accepting tasks.
             ~osiiso.QueueFullError: If a full bounded queue is fed from one of its own threads.
-            TypeError: If the subclass cannot run *fn*.
         """
-        self._validate_fn(fn)
         with self._lock:
             self._check_accepting()
             if self._size:
                 while self._outstanding >= self._size:
                     if self._inside():
                         raise QueueFullError("bounded queue is full; a queue task or hook cannot block on its own queue")
-                    self._done_cond.wait()
+                    self._done_cond.wait(_SLICE)
                     self._check_accepting()
             t = self._new_task(fn, args, opts)
             tid = t.handle.task_id
@@ -423,7 +487,7 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
         Spawning stays allowed while halted, so ``must_complete`` work released
         after an abort (for example by the timer) still finds a worker.
         """
-        to_start: list[threading.Thread] = []
+        to_start: list[tuple[int, threading.Thread]] = []
         with self._lock:
             if self._closed or not self._started:
                 return
@@ -432,14 +496,27 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
                 wid = next(self._wids)
                 th = threading.Thread(target=self._worker, args=(wid,), name=f"osiiso-worker-{wid}", daemon=True)
                 self._threads[wid] = th
-                to_start.append(th)
-        for th in to_start:
-            th.start()
+                to_start.append((wid, th))
+        started = 0
+        try:
+            for _, th in to_start:
+                th.start()
+                started += 1
+        finally:
+            if started < len(to_start):
+                # The interpreter refused a thread: forget the ones that never ran, or a stop would wait for them.
+                with self._lock:
+                    for wid, th in to_start[started:]:
+                        if self._threads.get(wid) is th:
+                            del self._threads[wid]
+                    self._workers_cond.notify_all()
 
     def _worker(self, wid: int) -> None:
-        """Pull ready tasks and run them until a stop sentinel arrives.
+        """Pull ready tasks and run them until the queue stops.
 
-        A failing :meth:`_worker_ctx` aborts the whole queue.
+        A stop sentinel ends the worker only while the queue is stopping or
+        stopped; one left over from an earlier stop is ignored.  A failing
+        :meth:`_worker_ctx` aborts the whole queue.
 
         Args:
             wid: Worker id used for the thread name and the worker registry.
@@ -449,22 +526,31 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             wctx = self._worker_ctx(wid)
         except BaseException:
             logger.exception("worker initializer failed; aborting queue")
-            with self._lock:
-                self._threads.pop(wid, None)
+            self._forget_worker(wid)
             self._abort(kill=True)
             return
         try:
             while True:
                 t = self._ready.get()
                 if t.fn is None:
-                    return
+                    with self._lock:
+                        self._stops = max(0, self._stops - 1)
+                        if self._stopping or not self._started:
+                            return
+                    continue
                 ctl = self._claim(t)
                 if ctl is not None:
                     self._attempts(t, ctl, wctx)
         finally:
             self._close_worker_ctx(wctx)
-            with self._lock:
-                self._threads.pop(wid, None)
+            self._forget_worker(wid)
+
+    def _forget_worker(self, wid: int) -> None:
+        """Deregister the calling worker and wake whoever is waiting for the workers to stop."""
+        with self._lock:
+            if self._threads.get(wid) is threading.current_thread():
+                del self._threads[wid]
+            self._workers_cond.notify_all()
 
     def _claim(self, t: _Task) -> _Ctl | None:
         """Take ownership of a dequeued task and register it as active.
@@ -526,12 +612,16 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
                                 raise _Cancelled from None
                             delay *= o.backoff
                         continue
-                    self._record(h, make_result(h, "failed", exception=exc, message=str(exc)))
+                    self._record(h, make_result(h, "failed", exception=exc, message=_describe(exc)))
                     return
                 self._record(h, make_result(h, "succeeded", value=value))
                 return
         except _Cancelled:
             self._record(h, make_result(h, "cancelled", message="cancelled"))
+        except BaseException as exc:
+            # Every outcome is recorded above; whatever escapes must not take the worker along or leave the task unresolved.
+            logger.exception("task %s failed outside its own error handling", h.name)
+            self._record(h, make_result(h, "failed", exception=exc, message=_describe(exc)))
         finally:
             with self._lock:
                 self._active.pop(h.task_id, None)
@@ -551,12 +641,15 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             fail_abort = result.status == "failed" and self._fail_policy == "fail_first" and not self._halt
             if fail_abort:
                 self._halt = True
+        local = self._local
+        local.publishing = getattr(local, "publishing", 0) + 1  # Lets a blocking call from a callback be refused.
         try:
             if fail_abort:
                 self._abort_tasks(kill=False)
             h._invoke_callbacks(callbacks)
             _emit(self._on_complete, result)
         finally:
+            local.publishing -= 1
             with self._lock:
                 self._publishing -= 1
                 # Wake idle waiters once nothing is left, and blocked submitters whenever capacity frees.
@@ -573,7 +666,7 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             ``True`` if the queue went idle, ``False`` if *timeout* elapsed first.
         """
         with self._done_cond:
-            return self._done_cond.wait_for(lambda: self._outstanding == 0 and self._publishing == 0, timeout=timeout)
+            return _wait_for(self._done_cond, lambda: self._outstanding == 0 and self._publishing == 0, timeout)
 
     def _cancel_task(self, task_id: str) -> bool:
         """Cancel one task: interrupt it if active, or withdraw it if it has not started.
@@ -625,30 +718,77 @@ class _SyncQueue(_QueueBase[SyncTaskHandle, SyncTaskGroup]):
             ctl.interrupt()
 
     def _stop_workers(self) -> None:
-        """Send one stop sentinel per worker and join them all (never joining the calling thread)."""
+        """Stop every worker and wait until none but the calling thread is left.
+
+        Spawning is switched off first, so a task submitted while the workers
+        wind down waits for the next :meth:`start` instead of bringing up a
+        worker this call would lose track of.  Workers deregister themselves as
+        they exit, and sentinels are topped up on every pass rather than issued
+        once, so the wait still ends if a worker started by a concurrent
+        :meth:`start` takes one meant for another.
+
+        A worker thread may stop its own queue (``shutdown(force=True)`` from a
+        hook or callback): it is never waited for, and it finds a sentinel of
+        its own once the hook returns.
+        """
+        current = threading.current_thread()
+        seen: set[threading.Thread] = set()
         with self._lock:
-            workers = list(self._threads.values())
-        if workers:
-            for _ in workers:
-                self._ready.put(_stop_task(next(self._counter)))
-            current = threading.current_thread()
-            for w in workers:
-                if w is not current:
-                    w.join()
-        self._purge_ready()
-        with self._lock:
-            self._threads.clear()
             self._started = False
+            self._stopping += 1
+            self._stoppers.add(current)
+            self._workers_cond.notify_all()  # A worker that is stopping the queue too must not go on waiting for this one.
+        try:
+            with self._lock:
+                while True:
+                    # Workers that are stopping the queue themselves are busy in their hooks: never wait for those.
+                    others = [w for w in self._threads.values() if w not in self._stoppers]
+                    for _ in range(len(self._threads) - self._stops):
+                        self._ready.put(_stop_task(next(self._counter)))
+                        self._stops += 1
+                    if not others:
+                        break
+                    seen.update(others)
+                    self._workers_cond.wait(_SLICE)
+            for w in seen:
+                w.join()  # Each has deregistered already, so this only waits for the thread to unwind.
+        finally:
+            with self._lock:
+                self._stoppers.discard(current)
+                self._stopping = max(0, self._stopping - 1)  # reset() may have zeroed it while this call was waiting.
+                if not self._stopping:
+                    self._purge_ready()
+                    # A worker that stopped the queue from a hook is still registered: it needs a sentinel to leave by.
+                    for _ in range(len(self._threads) - self._stops):
+                        self._ready.put(_stop_task(next(self._counter)))
+                        self._stops += 1
+                self._workers_cond.notify_all()  # start() waits for a stop in flight to finish.
+
+    def _settle(self) -> None:
+        """Wait for workers that are already on their way out (never from one of the queue's own threads).
+
+        A worker that stopped the queue from a hook is still unwinding when the
+        hook's ``shutdown()`` has done its work; ``reset()`` and a repeated
+        ``shutdown()`` wait for it here instead of tripping over it.
+        """
+        if self._inside():
+            return
+        with self._lock:
+            while self._threads and not self._started:
+                self._workers_cond.wait(_SLICE)
 
     def _purge_ready(self) -> None:
-        """Drop leftover stop sentinels and withdrawn tasks, so a restarted worker neither exits at once nor skips stale entries."""
-        kept: list[_Task] = []
-        while True:
-            try:
-                t = self._ready.get_nowait()
-            except queue_mod.Empty:
-                break
-            if t.fn is not None and t.handle.task_id in self._waiting:
-                kept.append(t)
-        for t in kept:
-            self._ready.put(t)
+        """Drop leftover stop sentinels and withdrawn tasks, so the ready queue holds live work only."""
+        with self._lock:
+            kept: list[_Task] = []
+            while True:
+                try:
+                    t = self._ready.get_nowait()
+                except queue_mod.Empty:
+                    break
+                if t.fn is not None and t.handle.task_id in self._waiting:
+                    kept.append(t)
+            for t in kept:
+                self._ready.put(t)
+            self._stops = 0
+            self._workers_cond.notify_all()  # A stop still in flight must top its sentinels up again.

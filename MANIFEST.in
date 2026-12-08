@@ -1,0 +1,4 @@
+include CHANGELOG.md
+graft examples
+graft tests
+global-exclude __pycache__ *.py[cod] *.sqlite3
