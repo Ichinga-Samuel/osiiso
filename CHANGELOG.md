@@ -12,6 +12,16 @@ This project follows semantic versioning where practical:
 
 ## [Unreleased]
 
+### Packaging
+
+- The `uvloop` extra now requires `uvloop>=0.24.0`.
+- The `dev` and `docs` extras are now dependency groups, so they no longer appear in the published metadata.
+  `uv sync` installs both. With pip 25.1 or newer, use `pip install -e . --group dev --group docs`.
+- The `dev` and `docs` groups require the current release of each tool. `dev` no longer installs `mkdocs`
+  (`docs` provides it) or the `coverage[toml]` extra (Python 3.11+ reads TOML natively).
+- pytest now refuses to run with pytest-asyncio older than 1.5.0 or pytest-timeout older than 2.4.0.
+- Removed setuptools settings that repeated its defaults. The wheel and sdist contents are unchanged.
+
 ---
 
 ## [1.2.0] — 2026-12-08

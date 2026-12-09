@@ -30,7 +30,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e .[dev]
+        run: python -m pip install --upgrade pip && python -m pip install -e . --group dev
 
       - name: Run Ruff
         run: ruff check . && ruff format --check .
@@ -58,7 +58,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e .[dev]
+        run: python -m pip install --upgrade pip && python -m pip install -e . --group dev
 
       - name: Run tests
         run: coverage run -m pytest
@@ -85,7 +85,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install docs dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e .[docs]
+        run: python -m pip install --upgrade pip && python -m pip install -e . --group docs
 
       - name: Build docs strictly
         run: mkdocs build --strict --clean

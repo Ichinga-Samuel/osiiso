@@ -32,23 +32,23 @@ pip install "osiiso[uvloop]"
 
 ## Development Install
 
-Clone the repository and install with development extras:
+Clone the repository and create the environment with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone https://github.com/Ichinga-Samuel/osiiso.git
 cd osiiso
-pip install -e ".[dev]"
+uv sync
 ```
 
-The package defines three extras:
+`uv sync` installs both development dependency groups. With pip 25.1 or newer, use
+`pip install -e . --group dev --group docs` instead.
 
-| Extra | Packages |
-|-------|----------|
-| `dev` | build, coverage[toml], mkdocs, mypy, pytest, pytest-asyncio, pytest-timeout, ruff, twine |
+| Dependency group | Packages |
+|------------------|----------|
+| `dev` | build, coverage, mypy, pytest, pytest-asyncio, pytest-timeout, ruff, twine |
 | `docs` | mkdocs, mkdocs-material, pymdown-extensions |
-| `uvloop` | uvloop ≥ 0.21 (not installed on Windows) |
 
-Building the documentation needs the `docs` extra as well: `pip install -e ".[dev,docs]"`.
+The package itself has one extra, `uvloop`, which installs uvloop ≥ 0.24 (nothing on Windows).
 
 ## Verify Installation
 

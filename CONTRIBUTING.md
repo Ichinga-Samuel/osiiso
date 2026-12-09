@@ -12,14 +12,14 @@ Requirements:
 - Python 3.13 or newer
 - [`uv`](https://docs.astral.sh/uv/) for the commands used in this repository, or standard `pip` as a fallback
 
-Create the project environment with the development and documentation extras:
+Create the project environment. It installs the `dev` and `docs` dependency groups by default:
 
 ```bash
-uv sync --extra dev --extra docs
+uv sync
 ```
 
-Without `uv`, run `python -m pip install -e ".[dev,docs]"` inside a virtual environment instead, and drop the
-`uv run` prefix (and its `--extra` flag) from the commands below.
+Without `uv`, run `python -m pip install -e . --group dev --group docs` (pip 25.1 or newer) inside a virtual
+environment instead, and drop the `uv run` prefix from the commands below.
 
 Run the test suite:
 
@@ -43,7 +43,7 @@ uv run mypy
 Build the documentation:
 
 ```bash
-uv run --extra docs mkdocs build --strict
+uv run mkdocs build --strict
 ```
 
 Build the package:
@@ -76,7 +76,7 @@ uv run python -m build
 5. Run `uv run pytest`.
 6. Run `uv run ruff check .` and `uv run ruff format --check .`.
 7. Run `uv run mypy`.
-8. Run `uv run --extra docs mkdocs build --strict` when docs changed.
+8. Run `uv run mkdocs build --strict` when docs changed.
 9. Update `CHANGELOG.md` under `[Unreleased]`.
 
 ## Coding guidelines
@@ -113,13 +113,13 @@ Replace `X.Y.Z` with the version being released.
 3. Run the checks: Ruff (lint and format), mypy, the test suite on Python 3.13 and 3.14, and the strict docs build.
 
     ```bash
-    uv sync --extra dev --extra docs
+    uv sync
     uv run ruff check .
     uv run ruff format --check .
     uv run mypy
-    uv run --isolated --python 3.13 --extra dev pytest
-    uv run --isolated --python 3.14 --extra dev pytest
-    uv run --extra docs mkdocs build --strict
+    uv run --isolated --python 3.13 pytest
+    uv run --isolated --python 3.14 pytest
+    uv run mkdocs build --strict
     ```
 
 4. Build the distributions into an empty `dist/` directory, check them, then install the wheel in a clean

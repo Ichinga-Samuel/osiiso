@@ -26,7 +26,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e .[dev]
+        run: python -m pip install --upgrade pip && python -m pip install -e . --group dev
 
       - name: Run Ruff
         run: ruff check . && ruff format --check .

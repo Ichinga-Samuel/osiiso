@@ -432,7 +432,7 @@ Full documentation is available at **[ichinga-samuel.github.io/osiiso](https://i
 Run the docs locally:
 
 ```bash
-python -m pip install -e ".[docs]"
+python -m pip install -e . --group docs
 mkdocs serve
 ```
 
@@ -444,14 +444,14 @@ mkdocs build --strict
 
 ## Development
 
-Create the project environment with the development and documentation extras:
+Create the project environment. It installs the `dev` and `docs` dependency groups by default:
 
 ```bash
-uv sync --extra dev --extra docs
+uv sync
 ```
 
-Without `uv`, run `python -m pip install -e ".[dev,docs]"` inside a virtual environment instead, and drop the
-`uv run` prefix (and its `--extra` flag) from the commands below.
+Without `uv`, run `python -m pip install -e . --group dev --group docs` (pip 25.1 or newer) inside a virtual
+environment instead, and drop the `uv run` prefix from the commands below.
 
 Run tests:
 
@@ -478,10 +478,10 @@ Build the package:
 uv run python -m build
 ```
 
-Build the docs with the docs extra:
+Build the docs:
 
 ```bash
-uv run --extra docs mkdocs build --strict
+uv run mkdocs build --strict
 ```
 
 ## Community

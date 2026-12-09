@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -38,22 +38,25 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-uvloop = ["uvloop>=0.21; sys_platform != 'win32'"]
+uvloop = ["uvloop>=0.24.0; sys_platform != 'win32'"]
+
+# Development tools are dependency groups, not extras: they stay out of the published metadata, and a
+# plain `uv sync` installs them (see default-groups below) instead of uninstalling them.
+[dependency-groups]
 docs = [
     "mkdocs>=1.6.1",
-    "mkdocs-material>=9.5",
-    "pymdown-extensions>=10.7",
+    "mkdocs-material>=9.8.2",
+    "pymdown-extensions>=13.1.2",
 ]
 dev = [
-    "build>=1.2.2",
-    "coverage[toml]>=7.10.5",
-    "mkdocs>=1.6.1",
-    "mypy>=1.15",
+    "build>=1.6.1",
+    "coverage>=7.18.0",
+    "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-timeout>=2.4.0",
-    "ruff>=0.12.10",
-    "twine>=6.1",
+    "ruff>=0.17.6",
+    "twine>=7.0.0",
 ]
 
 [project.urls]
@@ -63,21 +66,13 @@ Repository = "https://github.com/Ichinga-Samuel/osiiso"
 Issues = "https://github.com/Ichinga-Samuel/osiiso/issues"
 Changelog = "https://github.com/Ichinga-Samuel/osiiso/blob/master/CHANGELOG.md"
 
-[tool.setuptools]
-include-package-data = true
-
-[tool.setuptools.package-dir]
-"" = "src"
-
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["osiiso*"]
-
-[tool.setuptools.package-data]
-osiiso = ["py.typed"]
+[tool.uv]
+default-groups = ["dev", "docs"]
 
 [tool.pytest.ini_options]
-minversion = "9.2"
+# Refuse to run on stale plugins, such as a global pytest-asyncio older than 1.5, which leaks an event loop
+# that then fails whichever test happens to trigger garbage collection.
+required_plugins = ["pytest-asyncio>=1.5.0", "pytest-timeout>=2.4.0"]
 # Unknown options and markers, duplicate parametrization ids, and passing xfails are errors.
 strict = true
 asyncio_mode = "auto"
