@@ -77,7 +77,7 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/wheel-venv/bin/python" -c "import os, osiiso; v = os.environ['GITHUB_REF_NAME'].removeprefix('v'); assert osiiso.__version__ == v, (osiiso.__version__, v)"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
